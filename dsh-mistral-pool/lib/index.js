@@ -1795,8 +1795,22 @@ document.addEventListener('click',async(e)=>{const b=e.target.closest('button[da
 render();setInterval(render,15000)
 </script></body></html>`
 
+/** Parse an HTTP request target against a loopback base; returns null on malformed targets. */
+export function parseRequestUrl(rawUrl) {
+  try {
+    return new URL(rawUrl ?? '/', 'http://127.0.0.1')
+  } catch {
+    return null
+  }
+}
+
 /** Send a JSON response. */
 function sendJson(res, status, payload, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return
+  if (res.headersSent) {
+    res.destroy()
+    return
+  }
   const body = Buffer.from(JSON.stringify(payload), 'utf8')
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -2104,6 +2118,10 @@ export function apply(ctx, config = {}) {
           outHeaders[name] = value
         })
         res.writeHead(upstream.status, outHeaders)
+        if (!upstream.body) {
+          res.end()
+          return
+        }
         const node = Readable.fromWeb(upstream.body)
         node.on('data', (chunk) => {
           tap.push(chunk)
@@ -2425,25 +2443,34 @@ export function apply(ctx, config = {}) {
   }
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-    if (url.pathname === '/' || url.pathname === '/index.html') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(DASHBOARD)
-      return
+    try {
+      const url = parseRequestUrl(req.url)
+      if (!url) {
+        sendJson(res, 400, { error: 'bad request target' })
+        return
+      }
+      if (url.pathname === '/' || url.pathname === '/index.html') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(DASHBOARD)
+        return
+      }
+      if (url.pathname.startsWith('/__pool/')) {
+        handleAdmin(req, res, url).catch((error) => {
+          sendJson(res, 500, { error: String(error?.message ?? error) })
+        })
+        return
+      }
+      if (url.pathname.startsWith('/v1')) {
+        readBody(req)
+          .then((body) => serve(req, res, body))
+          .catch((error) => sendJson(res, 400, { error: String(error?.message ?? error) }))
+        return
+      }
+      sendJson(res, 404, { error: 'not found' })
+    } catch (error) {
+      logger?.warn?.(`mistral-pool: request failed: ${error?.message ?? error}`)
+      sendJson(res, 500, { error: String(error?.message ?? error) })
     }
-    if (url.pathname.startsWith('/__pool/')) {
-      handleAdmin(req, res, url).catch((error) => {
-        sendJson(res, 500, { error: String(error?.message ?? error) })
-      })
-      return
-    }
-    if (url.pathname.startsWith('/v1')) {
-      readBody(req)
-        .then((body) => serve(req, res, body))
-        .catch((error) => sendJson(res, 400, { error: String(error?.message ?? error) }))
-      return
-    }
-    sendJson(res, 404, { error: 'not found' })
   })
 
   const adapter = new MistralAdapter({

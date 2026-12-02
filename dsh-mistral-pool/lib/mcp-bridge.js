@@ -49,6 +49,11 @@ async function readBody(req) {
 }
 
 function writeJson(res, status, value) {
+  if (res.writableEnded || res.destroyed) return
+  if (res.headersSent) {
+    res.destroy()
+    return
+  }
   const body = JSON.stringify(value)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -103,7 +108,15 @@ export class McpBridge {
 
   async #listenOnce() {
     const server = createServer((req, res) => {
-      void this.#handle(req, res)
+      void this.#handle(req, res).catch((error) => {
+        this.log?.(`mcp: request failed: ${error instanceof Error ? error.message : String(error)}`)
+        if (res.writableEnded || res.destroyed) return
+        if (res.headersSent) {
+          res.destroy()
+          return
+        }
+        res.writeHead(500).end()
+      })
     })
     server.keepAliveTimeout = 0
     server.requestTimeout = 0
@@ -112,6 +125,9 @@ export class McpBridge {
       server.once('error', reject)
       server.listen(0, '127.0.0.1', () => {
         server.off('error', reject)
+        server.on('error', (error) => {
+          this.log?.(`mcp: server error: ${error instanceof Error ? error.message : String(error)}`)
+        })
         resolve()
       })
     })
@@ -162,7 +178,14 @@ export class McpBridge {
   }
 
   async #handle(req, res) {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    let url
+    try {
+      url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    } catch {
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('bad request target')
+      return
+    }
     const segments = url.pathname.split('/').filter(Boolean)
     const tenantKey = segments[1]
     if (segments[0] !== 'mcp' || segments.length !== 2 || !tenantKey) {

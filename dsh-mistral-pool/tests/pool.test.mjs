@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { connect } from 'node:net'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +33,7 @@ import {
   nextKeyId,
   normalizeModelEntry,
   normalizeUsage,
+  parseRequestUrl,
   pickNext,
   presetForModel,
   priceFor,
@@ -1817,5 +1819,56 @@ test('streamDirectResponses enforces image count/byte budgets, aligns tool image
     return
   } finally {
     if (upstream.listening) await new Promise((done) => upstream.close(done))
+  }
+})
+
+function sendRawHttpRequest(port, target) {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: '127.0.0.1', port })
+    const chunks = []
+    socket.once('error', reject)
+    socket.on('data', (chunk) => chunks.push(chunk))
+    socket.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    socket.once('connect', () => {
+      socket.end(`GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
+    })
+  })
+}
+
+test('parseRequestUrl parses valid paths and rejects malformed targets without throwing', () => {
+  assert.equal(parseRequestUrl('/v1/responses')?.pathname, '/v1/responses')
+  assert.equal(parseRequestUrl(undefined)?.pathname, '/')
+  assert.equal(parseRequestUrl('/normal')?.pathname, '/normal')
+  assert.equal(parseRequestUrl('//['), null)
+  assert.equal(parseRequestUrl('//'), null)
+  assert.equal(parseRequestUrl('http://[::1'), null)
+})
+
+test('pool proxy answers 400 to malformed request targets without crashing and keeps serving', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'pool-malformed-'))
+  const port = 28509
+  await writeFile(
+    join(home, 'mistral-pool.json'),
+    JSON.stringify({ version: 1, port, keys: [] }),
+  )
+  const ctx = {
+    effect(fn) { this._cleanup = fn() },
+    logger: { info() {}, warn() {}, error() {} },
+    get() { return undefined },
+  }
+  apply(ctx, { home })
+  await new Promise((done) => setTimeout(done, 150))
+  try {
+    for (const target of ['//[', '//', 'http://[::1']) {
+      const raw = await sendRawHttpRequest(port, target)
+      assert.match(raw, /^HTTP\/1\.1 400 Bad Request/, `expected 400 for ${target}, got:\n${raw}`)
+      assert.match(raw, /"bad request target"/)
+    }
+    const dashboard = await sendRawHttpRequest(port, '/')
+    assert.match(dashboard, /^HTTP\/1\.1 200 OK/)
+    const normal = await sendRawHttpRequest(port, '/normal')
+    assert.match(normal, /^HTTP\/1\.1 404 Not Found/)
+  } finally {
+    await ctx._cleanup?.()
   }
 })
