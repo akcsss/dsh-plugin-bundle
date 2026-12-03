@@ -2,7 +2,7 @@
 
 基于 DeepSeek Harness（DSH）的插件组合包。每个目录可以用 `path:` 单独安装。
 
-本仓库和 LINUX DO 上的介绍帖已经公开。Google 会用提示词做检测，插件这边已经用提示词处理做了缓解。封号已经出现。请谨慎使用：目前付费套餐暂时还没有封号，活动、赠送一类套餐封号比较集中。细节见 [dsh-llm-antigravity-acp](./dsh-llm-antigravity-acp)。
+本仓库和 LINUX DO 上的介绍帖已经公开。插件默认采用原生 `native`（Antigravity 执行）与 `cli` 额度查询以对齐官方合规边界，在 `bridge`（DSH 执行）模式下默认开启「提示词混淆」（可在设置页关闭）。封号已经出现，请谨慎使用：目前付费套餐暂时还没有封号，活动、赠送一类套餐封号比较集中。细节见 [dsh-llm-antigravity-acp](./dsh-llm-antigravity-acp)。
 
 | 目录 | 内容 |
 |---|---|
