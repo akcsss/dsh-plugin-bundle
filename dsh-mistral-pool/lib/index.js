@@ -2061,21 +2061,36 @@ export function apply(ctx, config = {}) {
    * pool is out of candidates. Replays are safe because nothing has been
    * written to the client yet: a failed attempt is fully buffered here.
    */
-  const serve = async (req, res, body) => {
+  const serve = async (req, res, body, parsedUrl) => {
     await ensure()
+    const clientAbort = new AbortController()
+    let activeNode = null
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort()
+        activeNode?.destroy()
+      }
+    }
+    const cleanupClose = () => {
+      res.off('close', onClientClose)
+    }
+    res.on('close', onClientClose)
     // One conversation keeps one key so its prompt cache keeps hitting.
     const affinity = affinityOf(req.headers, body)
     const maxAttempts = Math.max(1, Math.min(store.keys.length || 1, 8))
+    const upstreamBase = (store.upstream ?? DEFAULT_UPSTREAM).replace(/\/+$/, '')
+    const pathAndQuery = parsedUrl ? `${parsedUrl.pathname}${parsedUrl.search}` : (req.url ?? '/')
     let attempts = 0
     let lastStatus = 502
     let lastBody = ''
-    while (attempts < maxAttempts) {
+    while (attempts < maxAttempts && !clientAbort.signal.aborted) {
       attempts += 1
       const key = selectKey(store, affinity, {
         mode: 'direct',
         directKeyScope: store.directKeyScope ?? 'auto',
       })
       if (!key) {
+        cleanupClose()
         sendJson(res, 402, {
           error: {
             message: 'dsh-mistral-pool: no usable key left in the pool',
@@ -2085,7 +2100,7 @@ export function apply(ctx, config = {}) {
         })
         return
       }
-      const url = `${store.upstream ?? DEFAULT_UPSTREAM}${req.url}`
+      const url = `${upstreamBase}${pathAndQuery}`
       const headers = forwardableHeaders(req.headers, key.key)
       let upstream
       try {
@@ -2093,14 +2108,24 @@ export function apply(ctx, config = {}) {
           method: req.method,
           headers,
           body: req.method === 'GET' || req.method === 'HEAD' ? undefined : body,
-          signal: AbortSignal.timeout(600_000),
+          signal: AbortSignal.any([AbortSignal.timeout(600_000), clientAbort.signal]),
         })
       } catch (error) {
+        if (clientAbort.signal.aborted) {
+          cleanupClose()
+          return
+        }
         key.lastError = `network: ${error?.message ?? error}`.slice(0, 400)
         dirty()
         lastStatus = 502
         lastBody = key.lastError
         continue
+      }
+
+      if (clientAbort.signal.aborted) {
+        cleanupClose()
+        await upstream.body?.cancel().catch(() => {})
+        return
       }
 
       if (upstream.status >= 200 && upstream.status < 300) {
@@ -2119,20 +2144,24 @@ export function apply(ctx, config = {}) {
         })
         res.writeHead(upstream.status, outHeaders)
         if (!upstream.body) {
+          cleanupClose()
           res.end()
           return
         }
         const node = Readable.fromWeb(upstream.body)
+        activeNode = node
         node.on('data', (chunk) => {
           tap.push(chunk)
           res.write(chunk)
         })
         node.on('end', () => {
+          cleanupClose()
           tap.end()
           res.end()
           dirty()
         })
         node.on('error', (error) => {
+          cleanupClose()
           // The usage already seen is still real spend, so settle the tap
           // before dropping the client socket.
           tap.end()
@@ -2156,6 +2185,7 @@ export function apply(ctx, config = {}) {
         continue
       }
       // Not a key problem: hand the upstream error back untouched.
+      cleanupClose()
       res.writeHead(upstream.status, {
         'content-type': upstream.headers.get('content-type') ?? 'application/json',
         'cache-control': 'no-store',
@@ -2163,6 +2193,8 @@ export function apply(ctx, config = {}) {
       res.end(text)
       return
     }
+    cleanupClose()
+    if (clientAbort.signal.aborted) return
     sendJson(res, lastStatus, {
       error: {
         message: `dsh-mistral-pool: every candidate key failed; last upstream said: ${lastBody.slice(0, 300)}`,
@@ -2461,8 +2493,13 @@ export function apply(ctx, config = {}) {
         return
       }
       if (url.pathname.startsWith('/v1')) {
+        const origin = req.headers.origin
+        if ((origin && !isAllowedOrigin(origin)) || req.headers['sec-fetch-site'] === 'cross-site') {
+          sendJson(res, 403, { error: 'forbidden origin' })
+          return
+        }
         readBody(req)
-          .then((body) => serve(req, res, body))
+          .then((body) => serve(req, res, body, url))
           .catch((error) => sendJson(res, 400, { error: String(error?.message ?? error) }))
         return
       }

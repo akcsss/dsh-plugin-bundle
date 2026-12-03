@@ -1872,3 +1872,88 @@ test('pool proxy answers 400 to malformed request targets without crashing and k
     await ctx._cleanup?.()
   }
 })
+
+test('pool /v1 proxy rejects cross-origin browser callers, normalizes target URLs, and aborts upstream on client disconnect', async () => {
+  const seenUrls = []
+  let upstreamAborted = false
+  let releaseStream
+  const upstream = createServer((req, res) => {
+    seenUrls.push(req.url)
+    if (req.url === '/v1/slow') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"chunk":1}\n\n')
+      req.on('close', () => {
+        if (!res.writableEnded) upstreamAborted = true
+        releaseStream?.()
+      })
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ id: 'ok', usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+  })
+  await new Promise((done) => upstream.listen(0, '127.0.0.1', done))
+
+  const home = await mkdtemp(join(tmpdir(), 'pool-proxy-harden-'))
+  const port = 28510
+  await writeFile(
+    join(home, 'mistral-pool.json'),
+    JSON.stringify({
+      version: 1,
+      port,
+      upstream: `http://127.0.0.1:${upstream.address().port}`,
+      pricing: {},
+      currentId: 'k1',
+      keys: [key('k1')],
+    }),
+  )
+  const ctx = {
+    effect(fn) { this._cleanup = fn() },
+    logger: { info() {}, warn() {}, error() {} },
+    get() { return undefined },
+  }
+  apply(ctx, { home })
+  await new Promise((done) => setTimeout(done, 150))
+  try {
+    const evilOrigin = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: 'POST',
+      headers: { origin: 'https://evil.example', 'content-type': 'text/plain' },
+      body: '{}',
+    })
+    assert.equal(evilOrigin.status, 403)
+
+    const crossSite = await fetch(`http://127.0.0.1:${port}/v1/responses`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'cross-site', 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(crossSite.status, 403)
+    assert.equal(seenUrls.length, 0)
+
+    const ok = await fetch(`http://127.0.0.1:${port}/v1/responses?foo=1`, {
+      method: 'POST',
+      headers: { origin: `http://127.0.0.1:${port}`, 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(ok.status, 200)
+    assert.deepEqual(seenUrls, ['/v1/responses?foo=1'])
+
+    await new Promise((resolve, reject) => {
+      releaseStream = resolve
+      const socket = connect({ host: '127.0.0.1', port }, () => {
+        socket.write(`POST /v1/slow HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 2\r\n\r\n{}`)
+      })
+      socket.on('data', (chunk) => {
+        if (chunk.toString('utf8').includes('chunk')) {
+          socket.destroy()
+        }
+      })
+      socket.on('error', reject)
+      setTimeout(resolve, 1500)
+    })
+    await new Promise((done) => setTimeout(done, 80))
+    assert.equal(upstreamAborted, true)
+  } finally {
+    await ctx._cleanup?.()
+    if (upstream.listening) await new Promise((done) => upstream.close(done))
+  }
+})
