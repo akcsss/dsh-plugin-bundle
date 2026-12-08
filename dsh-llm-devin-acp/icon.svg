@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="Devin ACP">
+  <defs>
+    <linearGradient id="dv-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="52%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+    <radialGradient id="dv-glow" cx="48" cy="16" r="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="dv-mark" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <linearGradient id="dv-accent" x1="23" y1="24" x2="39" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#dv-bg)"/>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#dv-glow)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>
+  <path d="M17 16.5C17 15.1193 18.1193 14 19.5 14H31.5C41.7173 14 49.5 21.6112 49.5 32C49.5 42.3888 41.7173 50 31.5 50H19.5C18.1193 50 17 48.8807 17 47.5V16.5ZM23.5 20.2V43.8H31.2C38.1036 43.8 43 38.9647 43 32C43 25.0353 38.1036 20.2 31.2 20.2H23.5Z" fill="url(#dv-mark)"/>
+  <path d="M27.5 26.5L33.5 32L27.5 37.5" stroke="url(#dv-accent)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M35.2 37.5H38.5" stroke="#BAE6FD" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="45.5" cy="18.5" r="4.2" fill="#0B1120"/>
+  <circle cx="45.5" cy="18.5" r="2.8" fill="#38BDF8"/>
+</svg>

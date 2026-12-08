@@ -1,0 +1,8 @@
+# Bundle layer: mount the Devin provider beside the existing providers.
+# Volatile fields (displayName, modelDisplayNames, defaultMode, permissionPolicy,
+# contextWindow, visibleModels) are edited live from the Settings page and
+# composer model menu.
+- insert:
+    - id: llm-devin-acp
+      name: dsh-llm-devin-acp
+      inject: [llm, subprocess]

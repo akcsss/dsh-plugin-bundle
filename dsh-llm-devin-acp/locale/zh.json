@@ -1,0 +1,8 @@
+{
+  "meta": {
+    "title": "Devin 模型接入（ACP）",
+    "description": "DSH 一级模型提供方：支持 ACP（`native`，驱动官方 `devin acp`）与反代（`proxy`，直连 `GetChatMessage` 并由 DSH 执行工具）双引擎，共享多账号池、实时模型目录与周配额监控。"
+  },
+  "description": "把 Cognition Devin 作为 DeepSeek Harness 的一级模型 provider 接入。支持 ACP（`native`，运行官方 `devin acp` 原生工作区执行）与反代（`proxy`，直连 `GetChatMessage` 由 DSH 接管全部工具）双引擎，共享多账号调度、自动故障切换与额度监控。",
+  "usage": "1) 若使用 ACP 引擎，先安装官方 CLI：curl -fsSL https://cli.devin.ai/install.sh | bash（或 npm install -g devin）；2) 在「设置 → Devin → 账号」添加账号：浏览器登录、粘贴 API Key，或使用本机登录；3) 在模型选择器的 Devin 分组中选择模型。"
+}

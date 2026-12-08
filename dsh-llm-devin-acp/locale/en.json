@@ -1,0 +1,8 @@
+{
+  "meta": {
+    "title": "Devin Model Provider (ACP)",
+    "description": "DeepSeek Harness primary model provider for Cognition Devin with dual engines: ACP (`native`, driving `devin acp`) and Proxy (`proxy`, calling `GetChatMessage` directly so DSH runs every tool), sharing a multi-account pool, dynamic model catalog, and live plan quota."
+  },
+  "description": "Integrate Cognition Devin as a first-class DeepSeek Harness model provider. Choose between ACP (`native`, running official `devin acp` with its workspace tools) and Proxy (`proxy`, calling `GetChatMessage` directly so DSH runs every tool) while sharing one multi-account pool and real-time quota reader.",
+  "usage": "1) Install the official CLI (required for ACP mode): curl -fsSL https://cli.devin.ai/install.sh | bash (or npm install -g devin). 2) In Settings → Devin → Accounts, add an account with browser sign-in, paste an API key, or use this machine's login. 3) Pick a model from the Devin group in the model picker."
+}
