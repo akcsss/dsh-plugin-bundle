@@ -6,16 +6,25 @@
  * affinity on the upstream replica. Tool descriptions go into the system prompt:
  * the upstream treats the tool-definition description field as a classification
  * hint, so that field is the tool name and natural-language schema annotations
- * are stripped. Images are attached only on the current turn; earlier images
- * become a text placeholder, which is what the server accepts.
+ * are stripped. Historical images stay attached in `user`/`tool` messages so
+ * consecutive steps do not invalidate the KV-cache prefix; offloaded occurrences
+ * (`block.offloaded === true`) become deterministic placeholders, and exceeding
+ * the request image budget fails with `IMAGE_OFFLOAD_REQUIRED`.
  * @module dsh-llm-devin-acp/proxy/request
  */
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import {
+  IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, offloadedImageText, requiredImageOffload,
+  type ContentBlock, type GenerateOptions, type ImageBlock, type RequestMessage, type ToolSchema,
+} from '@deepseek-ai/dsh-llm'
+import {
+  DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM, DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM,
+  DEFAULT_PROXY_MAX_IMAGE_BYTES, DEFAULT_PROXY_MAX_IMAGES,
+} from '../config.ts'
 import type { Effort } from '../catalog.ts'
 import {
-  boolField, doubleField, fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField, varintValue,
+  ProtoWriter, fieldMap, stringValue, submessage, varintValue, wireFields,
 } from './proto.ts'
 import type { ImageResolver } from '../history.ts'
 
@@ -110,6 +119,14 @@ interface ChatPrompt {
   thinking: string
 }
 
+/** Optional per-request image count and base64 byte budget for proxy calls. */
+export interface ProxyImageBudget {
+  maxImages?: number
+  maxBytes?: number
+  countQuantum?: number
+  byteQuantum?: number
+}
+
 /** Services the request builder needs from the runtime. */
 export interface ProxyRequestInput {
   /** API key placed in metadata field 3. Never logged. */
@@ -122,6 +139,8 @@ export interface ProxyRequestInput {
   modelUid: string
   /** Sticky session identity reused across consecutive steps. */
   session?: ProxySessionIdentity
+  /** Optional image budget override; omitted fields fall back to config defaults. */
+  imageBudget?: ProxyImageBudget
   /** DSH request. */
   options: GenerateOptions
   /** Reads one image attachment. */
@@ -192,7 +211,14 @@ function systemPromptOf(options: GenerateOptions, tools: readonly ToolSchema[], 
   return base.length === 0 ? headed : `${base}\n\n${headed}`
 }
 
-function textOf(blocks: readonly ContentBlock[], attachImages: boolean): string {
+function offloadedPlaceholder(block: ImageBlock): string {
+  const attachment = block.attachment as { attachmentId?: unknown } | undefined
+  return typeof attachment?.attachmentId === 'string' && attachment.attachmentId.length > 0
+    ? offloadedImageText(block.attachment)
+    : HISTORY_IMAGE
+}
+
+function textOf(blocks: readonly ContentBlock[], allowImages: boolean): string {
   const parts: string[] = []
   for (const block of blocks) {
     switch (block?.type) {
@@ -202,7 +228,8 @@ function textOf(blocks: readonly ContentBlock[], attachImages: boolean): string 
       case 'reasoning':
         break
       case 'image':
-        if (!attachImages || block.offloaded === true) parts.push(HISTORY_IMAGE)
+        if (block.offloaded === true) parts.push(offloadedPlaceholder(block))
+        else if (!allowImages) parts.push(HISTORY_IMAGE)
         break
       case 'file':
         parts.push(`[file attachment: ${String((block as { name?: unknown }).name ?? 'unnamed')}]`)
@@ -237,103 +264,119 @@ function toolCallsOf(blocks: readonly ContentBlock[]): PromptToolCall[] {
   return calls
 }
 
-async function imagesOf(blocks: readonly ContentBlock[], resolveImage: ImageResolver, attach: boolean): Promise<{ images: PromptImage[]; failed: boolean }> {
-  if (!attach) return { images: [], failed: false }
+type ImageResolutionCache = Map<string, Promise<{ data: string; mimeType: string } | undefined>>
+
+async function resolveBlockImage(
+  block: ImageBlock,
+  resolveImage: ImageResolver,
+  cache: ImageResolutionCache,
+): Promise<{ data: string; mimeType: string } | undefined> {
+  const attachment = block.attachment as { attachmentId?: unknown } | undefined
+  const key = typeof attachment?.attachmentId === 'string' && attachment.attachmentId.length > 0
+    ? attachment.attachmentId
+    : undefined
+  if (key !== undefined) {
+    const cached = cache.get(key)
+    if (cached !== undefined) return cached
+  }
+  const task = resolveImage({ attachment: block.attachment }).catch(() => undefined)
+  if (key !== undefined) cache.set(key, task)
+  return task
+}
+
+async function imagesOf(
+  blocks: readonly ContentBlock[],
+  resolveImage: ImageResolver,
+  attach: boolean,
+  cache: ImageResolutionCache,
+): Promise<{ images: PromptImage[]; failed: boolean; blockBytes: Map<ContentBlock, number> }> {
+  const blockBytes = new Map<ContentBlock, number>()
+  if (!attach) return { images: [], failed: false, blockBytes }
   const images: PromptImage[] = []
   let failed = false
   for (const block of blocks) {
     if (block?.type !== 'image' || block.offloaded === true) continue
-    const resolved = await resolveImage(block as unknown as { attachment: unknown }).catch(() => undefined)
+    const resolved = await resolveBlockImage(block, resolveImage, cache)
     if (resolved === undefined || resolved.data.length === 0) {
       failed = true
+      blockBytes.set(block, 0)
       continue
     }
     const data = resolved.data.startsWith('data:') ? (resolved.data.split(',')[1] ?? '') : resolved.data
     if (data.length === 0) {
       failed = true
+      blockBytes.set(block, 0)
       continue
     }
+    blockBytes.set(block, data.length)
     images.push({ base64: data, mimeType: resolved.mimeType.length > 0 ? resolved.mimeType : 'image/png' })
   }
-  return { images, failed }
+  return { images, failed, blockBytes }
 }
 
-/**
- * Index of the first message of the current turn: everything after the last
- * assistant message. Images before that index become placeholders.
- */
-function currentTurnStart(messages: readonly RequestMessage[]): number {
-  let lastAssistant = -1
-  for (let index = 0; index < messages.length; index += 1) {
-    if (messages[index]?.role === 'assistant') lastAssistant = index
-  }
-  return lastAssistant + 1
-}
-
-function encodeMetadata(into: number[], input: ProxyRequestInput, fingerprint: string): void {
+function encodeMetadata(into: ProtoWriter, input: ProxyRequestInput, fingerprint: string): void {
   const version = input.version.length > 0 ? input.version : FALLBACK_CLIENT_VERSION
-  into.push(
-    ...stringField(1, CLIENT_IDE),
-    ...stringField(2, version),
-    ...stringField(3, input.apiKey),
-    ...stringField(4, 'en'),
-    ...stringField(5, input.platform),
-    ...stringField(7, version),
-    ...stringField(12, CLIENT_IDE),
-    ...stringField(31, fingerprint),
-  )
+  into.string(1, CLIENT_IDE)
+  into.string(2, version)
+  into.string(3, input.apiKey)
+  into.string(4, 'en')
+  into.string(5, input.platform)
+  into.string(7, version)
+  into.string(12, CLIENT_IDE)
+  into.string(31, fingerprint)
 }
 
-function encodePrompt(into: number[], prompt: ChatPrompt): void {
-  into.push(
-    ...stringField(1, prompt.id),
-    ...varintField(2, prompt.source),
-    ...stringField(3, prompt.text),
-  )
+function encodePrompt(into: ProtoWriter, prompt: ChatPrompt): void {
+  into.string(1, prompt.id)
+  into.varint(2, prompt.source)
+  into.string(3, prompt.text)
   for (const call of prompt.toolCalls) {
-    into.push(...messageField(6, nested => {
-      nested.push(...stringField(1, call.id), ...stringField(2, call.name), ...stringField(3, call.argumentsJson))
-    }))
+    into.message(6, nested => {
+      nested.string(1, call.id)
+      nested.string(2, call.name)
+      nested.string(3, call.argumentsJson)
+    })
   }
-  into.push(...stringField(7, prompt.toolCallId), ...boolField(9, prompt.isError))
+  into.string(7, prompt.toolCallId)
+  into.bool(9, prompt.isError)
   for (const image of prompt.images) {
-    into.push(...messageField(10, nested => {
-      nested.push(...stringField(1, image.base64), ...stringField(2, image.mimeType))
-    }))
+    into.message(10, nested => {
+      nested.string(1, image.base64)
+      nested.string(2, image.mimeType)
+    })
   }
-  into.push(...stringField(11, prompt.thinking))
+  into.string(11, prompt.thinking)
 }
 
-function encodeTool(into: number[], tool: ToolSchema): void {
+function encodeTool(into: ProtoWriter, tool: ToolSchema): void {
   const schema = JSON.stringify(stripSchema(tool.parameters, false))
-  into.push(...stringField(1, tool.name), ...stringField(2, tool.name), ...stringField(3, schema))
+  into.string(1, tool.name)
+  into.string(2, tool.name)
+  into.string(3, schema)
 }
 
-function encodeConfiguration(into: number[]): void {
-  into.push(
-    ...varintField(1, 1),
-    ...varintField(2, MAX_TOKENS),
-    ...varintField(3, MAX_NEWLINES),
-    ...doubleField(5, TEMPERATURE),
-    ...varintField(7, TOP_K),
-    ...doubleField(8, TOP_P),
-  )
+function encodeConfiguration(into: ProtoWriter): void {
+  into.varint(1, 1)
+  into.varint(2, MAX_TOKENS)
+  into.varint(3, MAX_NEWLINES)
+  into.double(5, TEMPERATURE)
+  into.varint(7, TOP_K)
+  into.double(8, TOP_P)
 }
 
-function encodeTrajectory(into: number[], trajectoryId: string): void {
-  into.push(
-    ...stringField(1, trajectoryId),
-    ...varintField(3, TRAJECTORY_TYPE_CASCADE),
-    ...varintField(4, STEP_TYPE_USER_INPUT),
-  )
+function encodeTrajectory(into: ProtoWriter, trajectoryId: string): void {
+  into.string(1, trajectoryId)
+  into.varint(3, TRAJECTORY_TYPE_CASCADE)
+  into.varint(4, STEP_TYPE_USER_INPUT)
 }
 
 /**
- * Encode one `GetChatMessageRequest`.
+ * Encode one `GetChatMessageRequest` and report how many images remain attached.
  * @param input - account, model, and the DSH request.
- * @returns the protobuf body (not yet Connect-framed).
+ * @returns the protobuf body (not yet Connect-framed) and retained image count.
+ * @throws {LlmError} `IMAGE_OFFLOAD_REQUIRED` when retained images exceed the budget.
  */
-export async function encodeChatRequest(input: ProxyRequestInput): Promise<Uint8Array> {
+export async function encodeChatRequestDetailed(input: ProxyRequestInput): Promise<{ body: Uint8Array; retainedImages: number }> {
   const tools = input.options.tools ?? []
   const messages = input.options.messages.filter(message => message.role !== 'developer')
   const systemTexts: string[] = []
@@ -345,16 +388,20 @@ export async function encodeChatRequest(input: ProxyRequestInput): Promise<Uint8
       .join('\n')
     if (text.length > 0) systemTexts.push(text)
   }
-  const turnStart = currentTurnStart(messages)
+  const imageCache: ImageResolutionCache = new Map()
+  const allBlockBytes = new Map<ContentBlock, number>()
+  const inputMessages: RequestMessage[] = []
   const prompts: ChatPrompt[] = []
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]
     if (message === undefined || message.role === 'system') continue
+    if (message.role === 'user' || message.role === 'tool') inputMessages.push(message)
     const promptIndex = prompts.length
     const blocks = message.content as readonly ContentBlock[]
-    const attach = index >= turnStart && message.role !== 'assistant'
-    const { images, failed } = await imagesOf(blocks, input.resolveImage, attach)
-    const text = textOf(blocks, attach)
+    const allowImages = message.role !== 'assistant'
+    const { images, failed, blockBytes } = await imagesOf(blocks, input.resolveImage, allowImages, imageCache)
+    for (const [block, bytes] of blockBytes) allBlockBytes.set(block, bytes)
+    const text = textOf(blocks, allowImages)
     const withFailure = failed ? (text.length > 0 ? `${text}\n${UNREADABLE_IMAGE}` : UNREADABLE_IMAGE) : text
     const rawId = (message as { id?: unknown }).id
     const assistantCalls = message.role === 'assistant' ? toolCallsOf(blocks) : []
@@ -399,26 +446,97 @@ export async function encodeChatRequest(input: ProxyRequestInput): Promise<Uint8
       })
     }
   }
+  const maxImages = input.imageBudget?.maxImages ?? DEFAULT_PROXY_MAX_IMAGES
+  const maxBytes = input.imageBudget?.maxBytes ?? DEFAULT_PROXY_MAX_IMAGE_BYTES
+  const countQuantum = Math.min(
+    input.imageBudget?.countQuantum ?? DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM,
+    maxImages,
+  )
+  const byteQuantum = input.imageBudget?.byteQuantum ?? DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM
+  const offloadImages = requiredImageOffload(
+    inputMessages,
+    // `allBlockBytes` already holds exact base64 string lengths (`data.length`).
+    { representation: 'raw', maxImages, maxBytes, countQuantum, byteQuantum },
+    block => allBlockBytes.get(block) ?? 0,
+  )
+  if (offloadImages > 0) {
+    throw new LlmError(
+      `Devin proxy request images exceed the route image budget; ${String(offloadImages)} more oldest occurrence(s) must be offloaded.`,
+      IMAGE_OFFLOAD_REQUIRED_CODE,
+      { offloadImages },
+    )
+  }
   const fingerprint = input.session?.fingerprint ?? randomBytes(FINGERPRINT_BYTES).toString('hex')
   const trajectoryId = input.session?.trajectoryId ?? randomUUID()
   const cascadeId = input.session?.cascadeId ?? randomUUID()
-  const bytes: number[] = []
-  bytes.push(
-    ...messageField(1, nested => { encodeMetadata(nested, input, fingerprint) }),
-    ...stringField(2, systemPromptOf(input.options, tools, systemTexts)),
-  )
-  for (const prompt of prompts) bytes.push(...messageField(3, nested => { encodePrompt(nested, prompt) }))
-  bytes.push(...varintField(7, REQUEST_TYPE_CASCADE))
-  bytes.push(...messageField(8, encodeConfiguration))
-  for (const tool of tools) bytes.push(...messageField(10, nested => { encodeTool(nested, tool) }))
-  bytes.push(
-    ...messageField(15, nested => { encodeTrajectory(nested, trajectoryId) }),
-    ...stringField(16, cascadeId),
-    ...varintField(20, PLANNER_MODE_DEFAULT),
-    ...stringField(21, input.modelUid),
-    ...stringField(22, randomUUID()),
-  )
-  return finishMessage(bytes)
+  const writer = new ProtoWriter()
+  writer.message(1, nested => { encodeMetadata(nested, input, fingerprint) })
+  writer.string(2, systemPromptOf(input.options, tools, systemTexts))
+  for (const prompt of prompts) writer.message(3, nested => { encodePrompt(nested, prompt) })
+  writer.varint(7, REQUEST_TYPE_CASCADE)
+  writer.message(8, encodeConfiguration)
+  for (const tool of tools) writer.message(10, nested => { encodeTool(nested, tool) })
+  writer.message(15, nested => { encodeTrajectory(nested, trajectoryId) })
+  writer.string(16, cascadeId)
+  writer.varint(20, PLANNER_MODE_DEFAULT)
+  writer.string(21, input.modelUid)
+  writer.string(22, randomUUID())
+  const retainedImages = prompts.reduce((sum, prompt) => sum + prompt.images.length, 0)
+  return { body: writer.finish(), retainedImages }
+}
+
+/**
+ * Encode one `GetChatMessageRequest`.
+ * @param input - account, model, and the DSH request.
+ * @returns the protobuf body (not yet Connect-framed).
+ */
+export async function encodeChatRequest(input: ProxyRequestInput): Promise<Uint8Array> {
+  return (await encodeChatRequestDetailed(input)).body
+}
+
+function encodeKeepaliveConfiguration(into: ProtoWriter, maxTokens: number): void {
+  into.varint(1, 1)
+  into.varint(2, maxTokens)
+  into.varint(3, 1)
+  into.double(5, TEMPERATURE)
+  into.varint(7, TOP_K)
+  into.double(8, TOP_P)
+}
+
+/**
+ * Rebuild a recorded `GetChatMessageRequest` payload for a silent cache-keepalive ping:
+ * every prefix field (metadata, system, prompts, images, tools, trajectory, cascadeId, modelUid)
+ * stays byte-identical while rotating `execution_id` (field 22) and optionally capping output
+ * generation in `configuration` (field 8, default `max_tokens = 1`).
+ * @param requestBody - previously encoded `GetChatMessageRequest` protobuf bytes.
+ * @param maxTokens - output token cap (`1` by default, or `null` to keep original config).
+ * @returns a fresh protobuf body ready for `streamChat`.
+ */
+export function buildKeepalivePingBody(requestBody: Uint8Array, maxTokens: number | null = 1): Uint8Array {
+  const writer = new ProtoWriter()
+  let wroteConfig = false
+  let wroteExecId = false
+  for (const entry of wireFields(requestBody)) {
+    if (entry.field === 8 && entry.bytes !== undefined) {
+      wroteConfig = true
+      if (maxTokens === null) writer.bytes(8, entry.bytes)
+      else writer.message(8, nested => encodeKeepaliveConfiguration(nested, maxTokens))
+      continue
+    }
+    if (entry.field === 22) {
+      wroteExecId = true
+      writer.string(22, randomUUID())
+      continue
+    }
+    if (entry.varint !== undefined) writer.varint(entry.field, entry.varint)
+    else if (entry.bytes !== undefined) writer.bytes(entry.field, entry.bytes)
+  }
+  if (!wroteConfig) {
+    if (maxTokens === null) writer.message(8, encodeConfiguration)
+    else writer.message(8, nested => encodeKeepaliveConfiguration(nested, maxTokens))
+  }
+  if (!wroteExecId) writer.string(22, randomUUID())
+  return writer.finish()
 }
 
 /**
@@ -468,7 +586,8 @@ export function parseCliModelCacheTtls(data: Uint8Array): Record<string, number>
  */
 export function encodeModelConfigsRequest(apiKey: string, version: string, platform: string): Uint8Array {
   const fingerprint = randomBytes(FINGERPRINT_BYTES).toString('hex')
-  return finishMessage(messageField(1, nested => {
+  const writer = new ProtoWriter()
+  writer.message(1, nested => {
     encodeMetadata(nested, {
       apiKey,
       version,
@@ -477,5 +596,6 @@ export function encodeModelConfigsRequest(apiKey: string, version: string, platf
       options: { provider: '', model: '', messages: [] },
       resolveImage: () => Promise.resolve(undefined),
     }, fingerprint)
-  }))
+  })
+  return writer.finish()
 }

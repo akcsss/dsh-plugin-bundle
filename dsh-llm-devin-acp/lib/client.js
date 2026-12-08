@@ -936,6 +936,13 @@ window.__ModuleLoader__.load({
       { value: 'proxy', label: t('Proxy', '反代') },
     ]
 
+    const keepaliveOptions = () => [
+      { value: 'off', label: t('Off', '关闭') },
+      { value: '30m', label: t('30 min', '30 分钟') },
+      { value: '2h', label: t('2 hours', '2 小时') },
+      { value: 'always', label: t('Always', '一直保活') },
+    ]
+
     function useStore(store) {
       return React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
     }
@@ -1479,6 +1486,12 @@ window.__ModuleLoader__.load({
                 ? tokens(usage.totalTokens)
                 : (quotaPill || t('Ready', '待命'))
 
+      const cachePings = cache && Number(cache.pings) > 0 ? Number(cache.pings) : 0
+      const keepaliveNote = cacheActive && cache
+        ? (cachePings > 0
+          ? t(`Kept alive ×${cachePings}`, `已续期 ${cachePings} 次`)
+          : (cache.keepalive === true ? t('Keepalive', '保活中') : null))
+        : null
       const titleParts = [
         `Devin (${stateLabel(effectiveState)})`,
         hasContext
@@ -1487,7 +1500,7 @@ window.__ModuleLoader__.load({
             ? `${t('Session tokens', '本会话用量')}: ${tokens(usage.totalTokens)}`
             : null,
         !error && !missingCli && !signedOut && cacheActive
-          ? `${t('Prompt cache', '缓存有效')}: ${formatCacheDetailed(cacheRemainingMs)}`
+          ? `${t('Prompt cache', '缓存有效')}: ${formatCacheDetailed(cacheRemainingMs)}${keepaliveNote ? ` · ${keepaliveNote}` : ''}`
           : null,
         signedOut ? t('Add an account in Settings → Devin', '请在「设置 → Devin」添加账号') : null,
         error ? error : null,
@@ -1498,7 +1511,7 @@ window.__ModuleLoader__.load({
         ? (cacheActive
           ? h('span', {
             style: cacheLow ? { color: 'var(--dsw-alias-state-warn-primary)', fontWeight: 500 } : undefined,
-          }, formatCacheDetailed(cacheRemainingMs))
+          }, `${formatCacheDetailed(cacheRemainingMs)}${keepaliveNote ? ` · ${keepaliveNote}` : ''}`)
           : h('span', { style: { opacity: 0.68 } }, t('Expired', '已过期')))
         : null
 
@@ -2640,7 +2653,16 @@ window.__ModuleLoader__.load({
               open: openKey === 'engine',
               onToggle: (next) => setOpenKey(next ? 'engine' : null),
               onChange: (v) => void applyPatch({ engineMode: v }),
-            }))
+            }),
+            proxyEngine ? h(ChoiceRow, {
+              label: t('Cache keepalive', '缓存保活'),
+              options: keepaliveOptions(),
+              value: status.cacheKeepalive || '30m',
+              disabled: busy,
+              open: openKey === 'keepalive',
+              onToggle: (next) => setOpenKey(next ? 'keepalive' : null),
+              onChange: (v) => void applyPatch({ cacheKeepalive: v }),
+            }) : null)
             : null,
           status && MS ? h(MS.ModelSelectionBlock, {
             adapter: devinModelAdapter(props.client),

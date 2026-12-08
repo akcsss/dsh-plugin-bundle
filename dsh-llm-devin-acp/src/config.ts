@@ -39,6 +39,13 @@ export const ENGINE_MODES = ['native', 'proxy'] as const
 /** One engine mode. */
 export type EngineMode = (typeof ENGINE_MODES)[number]
 
+/** Proxy prompt-cache keepalive retention options. */
+export const CACHE_KEEPALIVE_MODES = ['off', '30m', '2h', 'always'] as const
+/** One proxy prompt-cache keepalive mode. */
+export type CacheKeepaliveMode = (typeof CACHE_KEEPALIVE_MODES)[number]
+/** Default proxy prompt-cache keepalive window. */
+export const DEFAULT_CACHE_KEEPALIVE: CacheKeepaliveMode = '30m'
+
 /** One declared Devin account of the pool. */
 export interface AccountProfile {
   /** Directory key under `<home>/accounts`; empty asks the pool to assign one and save it back. */
@@ -61,6 +68,10 @@ export const CUSTOM_FUSION_PREFIX = 'custom-fusion-'
 export const DEFAULT_MAX_SIDEKICK_STEPS = 0
 export const MAX_FUSION_PRESETS = 32
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000
+export const DEFAULT_PROXY_MAX_IMAGES = 20
+export const DEFAULT_PROXY_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM = 5
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM = 4 * 1024 * 1024
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/
 
 /** One custom Lead + Sidekick Fusion pairing (active in proxy mode). */
@@ -137,6 +148,8 @@ export interface Config {
   configVersion: Volatile<number>
   /** Inference path. `native` is the Devin agent; `proxy` is the direct Connect chat call. */
   engineMode: Volatile<EngineMode>
+  /** Proxy prompt-cache keepalive budget while idle (`off`, `30m`, `2h`, `always`). */
+  cacheKeepalive?: Volatile<CacheKeepaliveMode>
   /** Fallback session mode used only when a request carries no DSH runtime-context permission knobs. */
   defaultMode: Volatile<ModeSelector>
   /** Fallback policy for `session/request_permission` when a request carries no DSH runtime-context knobs. */
@@ -147,6 +160,14 @@ export interface Config {
   visibleModels: Volatile<string[]>
   /** User-defined Lead + Sidekick Fusion presets (proxy mode). */
   fusionPresets: Volatile<FusionPreset[]>
+  /** Maximum retained images in one proxy request before triggering `IMAGE_OFFLOAD_REQUIRED`. */
+  proxyMaxImages?: number
+  /** Maximum aggregate base64 image payload bytes in one proxy request before triggering `IMAGE_OFFLOAD_REQUIRED`. */
+  proxyMaxImageBytes?: number
+  /** Count quantum when offloading excess proxy request images. */
+  proxyImageOffloadCountQuantum?: number
+  /** Byte quantum when offloading excess proxy request images. */
+  proxyImageOffloadByteQuantum?: number
   /** Whether plan quota is read from the Devin seat-management endpoint. */
   quotaEnabled: boolean
   /** Quota cache TTL in milliseconds (live setting). */
@@ -194,6 +215,7 @@ export const Config: z<Config> = z.object({
     ...ENGINE_MODES.map(mode => z.const(mode)),
     z.transform(z.const('bridge'), () => 'proxy' as const),
   ]).default('native')),
+  cacheKeepalive: maybeVolatile(z.union(CACHE_KEEPALIVE_MODES).default(DEFAULT_CACHE_KEEPALIVE)),
   defaultMode: maybeVolatile(z.union(MODE_SELECTORS).default('auto')),
   permissionPolicy: maybeVolatile(z.union(PERMISSION_POLICIES).default('ask-dsh')),
   contextWindow: maybeVolatile(z.number().step(1).min(0).default(0)),
@@ -209,6 +231,10 @@ export const Config: z<Config> = z.object({
     sidekickPrompt: z.string().default(''),
     enabled: z.boolean().default(true),
   })).default([])),
+  proxyMaxImages: z.number().step(1).min(1).default(DEFAULT_PROXY_MAX_IMAGES),
+  proxyMaxImageBytes: z.number().step(1).min(1024).default(DEFAULT_PROXY_MAX_IMAGE_BYTES),
+  proxyImageOffloadCountQuantum: z.number().step(1).min(1).default(DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM),
+  proxyImageOffloadByteQuantum: z.number().step(1).min(1024).default(DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM),
   quotaEnabled: z.boolean().default(true),
   quotaRefreshMs: maybeVolatile(z.number().step(1).min(5_000).max(86_400_000).default(120_000)),
   maxLiveSessions: z.number().step(1).min(1).max(64).default(8),
@@ -269,6 +295,31 @@ export function asPermissionPolicy(value: unknown): PermissionPolicy | undefined
  */
 export function asEngineMode(value: unknown): EngineMode | undefined {
   return typeof value === 'string' && (ENGINE_MODES as readonly string[]).includes(value) ? (value as EngineMode) : undefined
+}
+
+/**
+ * Narrow an arbitrary id to a cache keepalive mode.
+ * @param value - requested keepalive mode.
+ * @returns the mode, or undefined when invalid.
+ */
+export function asCacheKeepaliveMode(value: unknown): CacheKeepaliveMode | undefined {
+  return typeof value === 'string' && (CACHE_KEEPALIVE_MODES as readonly string[]).includes(value)
+    ? (value as CacheKeepaliveMode)
+    : undefined
+}
+
+/**
+ * Convert a {@link CacheKeepaliveMode} into a maximum idle keepalive duration in milliseconds.
+ * @param mode - keepalive mode.
+ * @returns idle budget in ms (`0` when off, `Infinity` when always).
+ */
+export function cacheKeepaliveBudgetMs(mode: CacheKeepaliveMode): number {
+  switch (mode) {
+    case 'off': return 0
+    case '30m': return 30 * 60_000
+    case '2h': return 2 * 60 * 60_000
+    case 'always': return Number.POSITIVE_INFINITY
+  }
 }
 
 /**

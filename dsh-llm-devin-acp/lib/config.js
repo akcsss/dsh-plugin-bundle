@@ -23,10 +23,18 @@ export const PERMISSION_POLICIES = ['ask-dsh', 'auto-allow', 'auto-deny'];
  * `proxy` calls `GetChatMessage` with the account key and lets DSH run every tool.
  */
 export const ENGINE_MODES = ['native', 'proxy'];
+/** Proxy prompt-cache keepalive retention options. */
+export const CACHE_KEEPALIVE_MODES = ['off', '30m', '2h', 'always'];
+/** Default proxy prompt-cache keepalive window. */
+export const DEFAULT_CACHE_KEEPALIVE = '30m';
 export const CUSTOM_FUSION_PREFIX = 'custom-fusion-';
 export const DEFAULT_MAX_SIDEKICK_STEPS = 0;
 export const MAX_FUSION_PRESETS = 32;
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000;
+export const DEFAULT_PROXY_MAX_IMAGES = 20;
+export const DEFAULT_PROXY_MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM = 5;
+export const DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM = 4 * 1024 * 1024;
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/;
 /**
  * Whether `id` is a valid custom proxy-Fusion identifier (`custom-fusion-...`).
@@ -86,6 +94,7 @@ export const Config = z.object({
         ...ENGINE_MODES.map(mode => z.const(mode)),
         z.transform(z.const('bridge'), () => 'proxy'),
     ]).default('native')),
+    cacheKeepalive: maybeVolatile(z.union(CACHE_KEEPALIVE_MODES).default(DEFAULT_CACHE_KEEPALIVE)),
     defaultMode: maybeVolatile(z.union(MODE_SELECTORS).default('auto')),
     permissionPolicy: maybeVolatile(z.union(PERMISSION_POLICIES).default('ask-dsh')),
     contextWindow: maybeVolatile(z.number().step(1).min(0).default(0)),
@@ -101,6 +110,10 @@ export const Config = z.object({
         sidekickPrompt: z.string().default(''),
         enabled: z.boolean().default(true),
     })).default([])),
+    proxyMaxImages: z.number().step(1).min(1).default(DEFAULT_PROXY_MAX_IMAGES),
+    proxyMaxImageBytes: z.number().step(1).min(1024).default(DEFAULT_PROXY_MAX_IMAGE_BYTES),
+    proxyImageOffloadCountQuantum: z.number().step(1).min(1).default(DEFAULT_PROXY_IMAGE_OFFLOAD_COUNT_QUANTUM),
+    proxyImageOffloadByteQuantum: z.number().step(1).min(1024).default(DEFAULT_PROXY_IMAGE_OFFLOAD_BYTE_QUANTUM),
     quotaEnabled: z.boolean().default(true),
     quotaRefreshMs: maybeVolatile(z.number().step(1).min(5_000).max(86_400_000).default(120_000)),
     maxLiveSessions: z.number().step(1).min(1).max(64).default(8),
@@ -156,6 +169,29 @@ export function asPermissionPolicy(value) {
  */
 export function asEngineMode(value) {
     return typeof value === 'string' && ENGINE_MODES.includes(value) ? value : undefined;
+}
+/**
+ * Narrow an arbitrary id to a cache keepalive mode.
+ * @param value - requested keepalive mode.
+ * @returns the mode, or undefined when invalid.
+ */
+export function asCacheKeepaliveMode(value) {
+    return typeof value === 'string' && CACHE_KEEPALIVE_MODES.includes(value)
+        ? value
+        : undefined;
+}
+/**
+ * Convert a {@link CacheKeepaliveMode} into a maximum idle keepalive duration in milliseconds.
+ * @param mode - keepalive mode.
+ * @returns idle budget in ms (`0` when off, `Infinity` when always).
+ */
+export function cacheKeepaliveBudgetMs(mode) {
+    switch (mode) {
+        case 'off': return 0;
+        case '30m': return 30 * 60_000;
+        case '2h': return 2 * 60 * 60_000;
+        case 'always': return Number.POSITIVE_INFINITY;
+    }
 }
 /**
  * Map a DSH request permission mode onto a Devin session mode.

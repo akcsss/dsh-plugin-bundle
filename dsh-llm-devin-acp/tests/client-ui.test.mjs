@@ -491,21 +491,21 @@ test('preflight helpers resolve binary, parse version, and classify auth status'
   assert.equal(extractShortVersion('devin 3000.14.30821 (a09cd7f323ee)'), '3000.14.30821')
 
   const signedOut = parseAuthStatusOutput(
-    'Not logged in.\n  Credentials path: /Users/test/.local/share/devin/credentials.toml\nRun `devin auth login` to authenticate.',
+    'Not logged in.\n  Credentials path: /Users/tester/.local/share/devin/credentials.toml\nRun `devin auth login` to authenticate.',
     '',
     0,
     {},
   )
   assert.equal(signedOut.authenticated, false)
   assert.equal(signedOut.method, 'none')
-  assert.equal(signedOut.credentialsPath, '/Users/test/.local/share/devin/credentials.toml')
+  assert.equal(signedOut.credentialsPath, '/Users/tester/.local/share/devin/credentials.toml')
 
   const apiKeyAuth = parseAuthStatusOutput('Not logged in.', '', 1, { WINDSURF_API_KEY: 'wk-test-123' })
   assert.equal(apiKeyAuth.authenticated, true)
   assert.equal(apiKeyAuth.method, 'api-key')
 
   const oauthAuth = parseAuthStatusOutput(
-    'Logged in as engineer@cognition.ai\n  Credentials path: /Users/test/.local/share/devin/credentials.toml',
+    'Logged in as engineer@cognition.ai\n  Credentials path: /Users/tester/.local/share/devin/credentials.toml',
     '',
     0,
     {},
@@ -617,6 +617,8 @@ test('remote validators and DevinRemote enforce typed request contracts', async 
   assert.throws(() => parseConfigureRequest({ engineMode: 'bridge' }), /Invalid devin engineMode/)
   assert.throws(() => parseConfigureRequest({ engineMode: 'sidecar' }), /Invalid devin engineMode/)
   assert.equal(parseConfigureRequest({ engineMode: 'proxy' }).engineMode, 'proxy')
+  assert.equal(parseConfigureRequest({ cacheKeepalive: 'always' }).cacheKeepalive, 'always')
+  assert.throws(() => parseConfigureRequest({ cacheKeepalive: '15m' }), /Invalid devin cacheKeepalive/)
   assert.throws(() => parseConfigureRequest({ permissionPolicy: 'invalid-policy' }), /Invalid devin permissionPolicy/)
   assert.throws(() => parseConfigureRequest({ contextWindow: -10 }), /Invalid devin contextWindow/)
   assert.ok(typeof DevinRemote === 'function')
@@ -1455,5 +1457,80 @@ test('FusionPanel manages custom Proxy Fusion presets and official ACP Fusion pa
   const popoverText = textOf(findOne(pillView.tree, (node) => node.props?.role === 'dialog'))
   assert.match(popoverText, /主模型.*claude-opus-5-5.*10K.*2 次/)
   assert.match(popoverText, /副手.*swe-2-1.*10K.*2 次.*50%/)
+  pillView.unmount()
+})
+
+test('SettingsCard shows Cache keepalive row only in proxy mode and StatusPill surfaces keepalive status', async () => {
+  const nativeSettings = loadClientPlugin({
+    language: 'zh-CN',
+    initialStatus: { engineMode: 'native', cacheKeepalive: '30m' },
+  })
+  const nativeSlot = nativeSettings.registered.get('settings.section')
+  const nativeView = nativeSettings.mount(nativeSlot.Component, nativeSlot.meta.inject())
+  await flush()
+  assert.equal(findOne(nativeView.tree, (node) => node.tag === 'button' && /缓存保活/.test(textOf(node))), null, 'native ACP mode hides proxy keepalive setting')
+  nativeView.unmount()
+
+  const proxySettings = loadClientPlugin({
+    language: 'zh-CN',
+    initialStatus: { engineMode: 'proxy', cacheKeepalive: '30m' },
+  })
+  const secSlot = proxySettings.registered.get('settings.section')
+  const secView = proxySettings.mount(secSlot.Component, secSlot.meta.inject())
+  await flush()
+  const mainCard = () => findOne(secView.tree, (node) => node.props?.className === 'dsh-dv-card')
+  const kaBtn = findOne(mainCard(), (node) => node.tag === 'button' && /缓存保活/.test(textOf(node)))
+  assert.ok(kaBtn, 'Cache keepalive row renders in proxy mode')
+  assert.match(textOf(kaBtn), /30 分钟/)
+  kaBtn.props.onClick()
+  await flush()
+  const kaOpts = findAll(mainCard(), (node) => node.tag === 'button' && /dsh-dv-option/.test(node.props?.className || ''))
+  assert.deepEqual(kaOpts.map((node) => textOf(node)), ['关闭', '30 分钟', '2 小时', '一直保活'])
+  kaOpts.find((node) => textOf(node) === '一直保活').props.onClick()
+  await flush()
+  assert.deepEqual(proxySettings.configureCalls.at(-1), { cacheKeepalive: 'always' })
+  secView.unmount()
+
+  const kaPill = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      usage: async ({ sessionId }) => ({
+        session: {
+          sessionId,
+          model: 'swe-2-1',
+          mode: 'proxy',
+          accountId: 'default',
+          inputTokens: 20_000,
+          outputTokens: 500,
+          reasoningTokens: 0,
+          cacheReadTokens: 15_000,
+          totalTokens: 35_500,
+          contextTokens: 20_000,
+          turns: 1,
+          updatedAt: new Date(FIXED_NOW).toISOString(),
+        },
+        cache: {
+          expiresAt: new Date(FIXED_NOW + 275_000).toISOString(),
+          ttlMs: 300_000,
+          updatedAt: new Date(FIXED_NOW).toISOString(),
+          source: 'default',
+          model: 'swe-2-1',
+          keepalive: true,
+          pings: 2,
+        },
+        status: makeDefaultStatus({ engineMode: 'proxy', cacheKeepalive: 'always' }),
+      }),
+    },
+  })
+  const pillSlot = kaPill.registered.get('conversation.input.right')
+  const pillView = kaPill.mount(pillSlot.Component, pillSlot.meta.inject('sess-ka-ui'))
+  await flush()
+  const button = findOne(pillView.tree, (node) => node.tag === 'button')
+  assert.equal(textOf(button), '20K· 4:35', 'capsule body stays compact')
+  assert.match(button.props.title, /缓存有效: 4 分 35 秒 · 已续期 2 次/)
+  button.props.onClick()
+  await flush()
+  const dialogText = textOf(findOne(pillView.tree, (node) => node.props?.role === 'dialog'))
+  assert.match(dialogText, /缓存有效4 分 35 秒 · 已续期 2 次/)
   pillView.unmount()
 })

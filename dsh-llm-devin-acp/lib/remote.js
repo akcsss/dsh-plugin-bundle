@@ -7,7 +7,7 @@
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import { MAX_ACCOUNT_REMARK, isAccountId } from "./accounts.js";
 import { EFFORTS } from "./catalog.js";
-import { CONFIG_VERSION, CUSTOM_FUSION_PREFIX, DEFAULT_MAX_SIDEKICK_STEPS, MAX_FUSION_PRESETS, MAX_SIDEKICK_PROMPT_CHARS, asEngineMode, asModeSelector, asPermissionPolicy, isCustomFusionId, } from "./config.js";
+import { CONFIG_VERSION, CUSTOM_FUSION_PREFIX, DEFAULT_MAX_SIDEKICK_STEPS, MAX_FUSION_PRESETS, MAX_SIDEKICK_PROMPT_CHARS, asCacheKeepaliveMode, asEngineMode, asModeSelector, asPermissionPolicy, isCustomFusionId, } from "./config.js";
 /** Package name used for Typert descriptor identities. */
 export const PACKAGE_NAME = 'dsh-llm-devin-acp';
 /** Cordis service key and wire namespace. */
@@ -283,6 +283,12 @@ export function parseConfigureRequest(value) {
         if (engineMode === undefined)
             throw new TypeError('Invalid devin engineMode');
         out.engineMode = engineMode;
+    }
+    if (record.cacheKeepalive !== undefined) {
+        const mode = asCacheKeepaliveMode(record.cacheKeepalive);
+        if (mode === undefined)
+            throw new TypeError('Invalid devin cacheKeepalive');
+        out.cacheKeepalive = mode;
     }
     if (record.defaultMode !== undefined) {
         const mode = asModeSelector(record.defaultMode);

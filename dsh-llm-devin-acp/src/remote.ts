@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_SIDEKICK_STEPS,
   MAX_FUSION_PRESETS,
   MAX_SIDEKICK_PROMPT_CHARS,
+  asCacheKeepaliveMode,
   asEngineMode,
   asModeSelector,
   asPermissionPolicy,
@@ -339,6 +340,11 @@ export function parseConfigureRequest(value: unknown): LiveOverrides {
     const engineMode = asEngineMode(record.engineMode)
     if (engineMode === undefined) throw new TypeError('Invalid devin engineMode')
     out.engineMode = engineMode
+  }
+  if (record.cacheKeepalive !== undefined) {
+    const mode = asCacheKeepaliveMode(record.cacheKeepalive)
+    if (mode === undefined) throw new TypeError('Invalid devin cacheKeepalive')
+    out.cacheKeepalive = mode
   }
   if (record.defaultMode !== undefined) {
     const mode = asModeSelector(record.defaultMode)

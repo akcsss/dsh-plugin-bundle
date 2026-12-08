@@ -222,6 +222,7 @@ export function createProxyFusionState(specId, now = Date.now()) {
         hostLastUserDigest: '',
         hostUserCount: 0,
         pendingLeadToolCallIds: [],
+        inFlight: 0,
         lastUsed: now,
     };
 }
