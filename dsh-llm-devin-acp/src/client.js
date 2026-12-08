@@ -418,6 +418,7 @@ window.__ModuleLoader__.load({
       '.dsh-dv-fusion{display:flex;flex-direction:column;gap:10px}',
       '.dsh-dv-fusion-card{display:flex;flex-direction:column;gap:8px;padding:12px 16px;border:0.5px solid var(--dsw-alias-settings-card-stroke, color-mix(in srgb, currentColor 14%, transparent));border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-settings-card-fill, transparent)}',
       '.dsh-dv-fusion-field{display:flex;flex-direction:column;gap:5px;min-width:0}',
+      '.dsh-dv-fusion-name{width:100%;height:34px;padding:4px 10px;flex:none}',
       '.dsh-dv-fusion-textarea{width:100%;min-height:66px;resize:vertical;padding:6px 8px;font-family:inherit;line-height:1.45}',
       '.dsh-dv-fusion-chips{display:flex;flex-wrap:wrap;gap:6px}',
       '.dsh-dv-fusion-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:11px;line-height:18px;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 6%, transparent));color:var(--dsw-alias-label-primary)}',
@@ -1618,7 +1619,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-dv-acc-stat-label' }, t('Display name', '组合名称')),
           h('input', {
             type: 'text',
-            className: 'dsh-dv-input dsh-dv-acc-field',
+            className: 'dsh-dv-input dsh-dv-fusion-name',
             value: draft.name,
             maxLength: 80,
             'aria-label': t('Fusion preset name', '组合名称'),
