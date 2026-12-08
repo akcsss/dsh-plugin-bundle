@@ -17,11 +17,11 @@ import { ENGINE_MODES, MODE_SELECTORS, PERMISSION_POLICIES, asEngineMode, curren
 import { extractDshPolicy, inputBlocks, messageKey, openingPrompt } from "./history.js";
 import { readModelMetadata } from "./model-metadata.js";
 import { labeled } from "./labels.js";
-import { encodeChatRequest, chatModelUid } from "./proxy/request.js";
+import { CLI_MODEL_CONFIGS_PATH, DEFAULT_PROMPT_CACHE_TTL_MS, EXTENDED_1H_CACHE_TTL_MS, chatModelUid, createProxySession, encodeChatRequest, encodeModelConfigsRequest, parseCliModelCacheTtls, } from "./proxy/request.js";
 import { ProxyResponseAssembler } from "./proxy/response.js";
 import { streamChat } from "./proxy/stream.js";
 import { binarySignature, runDevinPreflight } from "./preflight.js";
-import { DevinQuotaReader } from "./quota.js";
+import { DEFAULT_QUOTA_ENDPOINT, DevinQuotaReader } from "./quota.js";
 import { discoverHistoricalDevinSessions, mergeDevinTelemetry, readDevinSessionTelemetry, readMaxRowId, sessionDbPath, } from "./session-db.js";
 import { KeyedMutex, delay, digest } from "./util.js";
 /** Failure codes that move a conversation to another account before any output. */
@@ -89,6 +89,7 @@ export class DevinRuntime {
     host;
     config;
     conversations = new Map();
+    proxySessions = new Map();
     sessionUsage = new Map();
     sessionLinks = new Map();
     sessionLinksLoaded = false;
@@ -120,6 +121,12 @@ export class DevinRuntime {
     metadataLoadedAt = 0;
     /** In-flight `devin models list` read. */
     metadataTask;
+    /** Per-model cache keepalive TTLs parsed from `GetCliModelConfigs`. */
+    modelCacheTtls = new Map();
+    /** When `GetCliModelConfigs` last succeeded. */
+    modelConfigsLoadedAt = 0;
+    /** In-flight `GetCliModelConfigs` read. */
+    modelConfigsTask;
     /**
      * @param host - runtime wiring.
      * @param config - validated configuration.
@@ -849,6 +856,54 @@ export class DevinRuntime {
         await this.metadataTask;
     }
     /**
+     * Fetch per-model prompt-cache keepalive intervals from `GetCliModelConfigs`.
+     * Non-fatal: falls back cleanly to default 5m / 1h cache windows on failure.
+     * @param force - ignore the 6h freshness window.
+     */
+    async refreshModelCacheTtls(force = false) {
+        if (this.host.fetchProto === undefined)
+            return;
+        if (!force && this.modelConfigsLoadedAt > 0 && Date.now() - this.modelConfigsLoadedAt < MODEL_METADATA_TTL_MS)
+            return;
+        if (this.modelConfigsTask !== undefined)
+            return this.modelConfigsTask;
+        const fetchProto = this.host.fetchProto;
+        this.modelConfigsTask = (async () => {
+            const target = this.quotaTargets()[0];
+            if (target === undefined)
+                return;
+            const endpoint = (target.apiServerUrl ?? '').trim().replace(/\/+$/, '') || DEFAULT_QUOTA_ENDPOINT;
+            const ver = this.preflight?.shortVersion;
+            const version = ver !== undefined && ver !== 'unknown' ? ver : '';
+            const platform = process.platform === 'win32' ? 'windows' : process.platform;
+            try {
+                const response = await fetchProto(`${endpoint}${CLI_MODEL_CONFIGS_PATH}`, {
+                    headers: {
+                        'content-type': 'application/proto',
+                        'connect-protocol-version': '1',
+                        authorization: `Basic ${target.apiKey}-${target.apiKey}`,
+                    },
+                    body: encodeModelConfigsRequest(target.apiKey, version, platform),
+                    signal: AbortSignal.timeout(15_000),
+                });
+                if (response.status !== 200 || response.body === undefined || response.body.length === 0 || this.disposed)
+                    return;
+                const parsed = parseCliModelCacheTtls(response.body);
+                this.modelConfigsLoadedAt = Date.now();
+                this.modelCacheTtls.clear();
+                for (const [key, ttlMs] of Object.entries(parsed)) {
+                    this.modelCacheTtls.set(key, ttlMs);
+                }
+            }
+            catch (error) {
+                if (!this.disposed) {
+                    this.host.log.warn(`devin-acp: GetCliModelConfigs failed: ${error instanceof Error ? error.message : String(error)}`);
+                }
+            }
+        })().finally(() => { this.modelConfigsTask = undefined; });
+        await this.modelConfigsTask;
+    }
+    /**
      * Refresh CLI preflight, every account's credential, and the model catalog
      * of every signed-in account (or one account). Failures stay non-fatal and
      * surface on the account rows.
@@ -878,6 +933,9 @@ export class DevinRuntime {
                 if (this.disposed)
                     return;
                 await this.refreshAccounts();
+                if (this.disposed)
+                    return;
+                await this.refreshModelCacheTtls();
                 if (this.disposed || (this.preflight !== undefined && !this.preflight.cliFound))
                     return;
                 const targets = [...this.slots.values()].filter(slot => (accountId === undefined ? slot.layout.enabled : slot.layout.id === accountId) && slot.credential !== undefined);
@@ -1142,10 +1200,55 @@ export class DevinRuntime {
                 billedTokens,
                 internalCalls: merged.steps,
                 turns: prev?.turns ?? Math.max(1, link.refs.length),
-                updatedAt: new Date().toISOString(),
+                updatedAt: prev?.updatedAt ?? (merged.lastCallAtMs !== undefined ? new Date(merged.lastCallAtMs).toISOString() : link.updatedAt),
             });
         }
         return merged;
+    }
+    /**
+     * Resolve the prompt-cache TTL window for one model.
+     * @param model - model id or option value.
+     * @param telemetry - optional session telemetry carrying `cacheCreation1hTokens`.
+     * @returns cache TTL in ms and the source that selected it.
+     */
+    cacheTtlFor(model, telemetry) {
+        if ((telemetry?.cacheCreation1hTokens ?? 0) > 0) {
+            return { ttlMs: EXTENDED_1H_CACHE_TTL_MS, source: '1h-write' };
+        }
+        const candidates = [model, this.catalog.find(model)?.value, this.catalog.find(model)?.id]
+            .filter((entry) => typeof entry === 'string' && entry.length > 0);
+        for (const key of candidates) {
+            const ttlMs = this.modelCacheTtls.get(key);
+            if (ttlMs !== undefined && ttlMs > 0)
+                return { ttlMs, source: 'server-config' };
+        }
+        return { ttlMs: DEFAULT_PROMPT_CACHE_TTL_MS, source: 'default' };
+    }
+    /**
+     * Compute the prompt-cache expiry countdown snapshot for one session.
+     * @param sessionId - DSH session id.
+     * @param telemetry - optional resolved session telemetry.
+     * @param session - optional resolved session usage snapshot.
+     * @returns cache expiry status, or null when no turn has completed yet.
+     */
+    cacheStatus(sessionId, telemetry, session) {
+        const resolvedSession = session === undefined ? (this.usage(sessionId) ?? null) : session;
+        const sessionMs = resolvedSession?.updatedAt ? Date.parse(resolvedSession.updatedAt) : NaN;
+        const dbMs = telemetry?.lastCallAtMs ?? 0;
+        const lastMs = resolvedSession?.mode === 'proxy'
+            ? (Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : dbMs)
+            : Math.max(dbMs, Number.isFinite(sessionMs) && sessionMs > 0 ? sessionMs : 0);
+        if (lastMs <= 0)
+            return null;
+        const model = resolvedSession?.model ?? '';
+        const { ttlMs, source } = this.cacheTtlFor(model, telemetry);
+        return {
+            expiresAt: new Date(lastMs + ttlMs).toISOString(),
+            ttlMs,
+            updatedAt: new Date(lastMs).toISOString(),
+            source,
+            model,
+        };
     }
     /** @returns one row per configured account. */
     accounts() {
@@ -1433,9 +1536,23 @@ export class DevinRuntime {
      * @param options - the generation request.
      * @param model - resolved option value.
      */
+    proxySessionFor(key, accountId) {
+        const existing = this.proxySessions.get(key);
+        if (existing !== undefined && existing.accountId === accountId) {
+            existing.lastUsed = Date.now();
+            return existing.session;
+        }
+        const session = createProxySession();
+        this.proxySessions.set(key, { accountId, session, lastUsed: Date.now() });
+        return session;
+    }
     async *streamProxy(options, model) {
+        if (this.modelConfigsLoadedAt === 0 && this.host.fetchProto !== undefined) {
+            void this.refreshModelCacheTtls(false);
+        }
         const tried = new Set();
         const failures = [];
+        const convKey = this.conversationKey(options);
         for (;;) {
             const layout = this.pool.choose(undefined, candidate => !tried.has(candidate.id) && this.eligible(candidate, model), () => 0);
             if (layout === undefined)
@@ -1448,11 +1565,13 @@ export class DevinRuntime {
                 continue;
             }
             const version = this.preflight?.shortVersion;
+            const proxySession = this.proxySessionFor(convKey, layout.id);
             const body = await encodeChatRequest({
                 apiKey: credential.apiKey,
                 version: version !== undefined && version !== 'unknown' ? version : '',
                 platform: process.platform === 'win32' ? 'windows' : process.platform,
                 modelUid: this.proxyModelUid(model, options.reasoningEffort),
+                session: proxySession,
                 options,
                 resolveImage: this.safeResolveImage(),
             });
@@ -1886,6 +2005,10 @@ export class DevinRuntime {
                 this.conversations.delete(conv.key);
             }
         }
+        for (const [key, entry] of [...this.proxySessions.entries()]) {
+            if (now - entry.lastUsed > effectiveMainTtl)
+                this.proxySessions.delete(key);
+        }
         for (const slot of this.slots.values()) {
             if (!slot.proc?.alive || this.liveSessionsOf(slot.layout.id) > 0 || slot.probing > 0) {
                 slot.idleSince = undefined;
@@ -1915,10 +2038,13 @@ export class DevinRuntime {
             await this.preflightTask.catch(() => undefined);
         if (this.metadataTask !== undefined)
             await this.metadataTask.catch(() => undefined);
+        if (this.modelConfigsTask !== undefined)
+            await this.modelConfigsTask.catch(() => undefined);
         await Promise.all([...this.slots.values()].map(slot => slot.starting?.catch(() => undefined)));
         for (const conv of this.conversations.values())
             this.resetConversation(conv);
         this.conversations.clear();
+        this.proxySessions.clear();
         await Promise.all([...this.slots.values()].map(async (slot) => {
             const proc = slot.proc;
             slot.proc = undefined;

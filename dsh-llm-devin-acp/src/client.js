@@ -669,6 +669,41 @@ window.__ModuleLoader__.load({
             : t('Add an account under Accounts below: sign in with a browser, paste an API key, or reuse this machine\'s login.', '在下方「账号」中添加：浏览器登录、粘贴 API Key，或使用本机登录。')))
     }
 
+    function formatCacheCompact(remainingMs) {
+      const totalSec = Math.max(1, Math.ceil(remainingMs / 1_000))
+      if (totalSec >= 3_600) {
+        const hours = Math.floor(totalSec / 3_600)
+        const mins = Math.floor((totalSec % 3_600) / 60)
+        return `${hours}h${String(mins).padStart(2, '0')}m`
+      }
+      if (totalSec >= 600) return `${Math.floor(totalSec / 60)}m`
+      if (totalSec >= 60) {
+        const mins = Math.floor(totalSec / 60)
+        const secs = totalSec % 60
+        return `${mins}:${String(secs).padStart(2, '0')}`
+      }
+      return `${totalSec}s`
+    }
+
+    function formatCacheDetailed(remainingMs) {
+      const totalSec = Math.max(1, Math.ceil(remainingMs / 1_000))
+      if (totalSec >= 3_600) {
+        const hours = Math.floor(totalSec / 3_600)
+        const mins = Math.floor((totalSec % 3_600) / 60)
+        return isZh()
+          ? (mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`)
+          : (mins > 0 ? `${hours}h ${mins}m` : `${hours}h`)
+      }
+      if (totalSec >= 60) {
+        const mins = Math.floor(totalSec / 60)
+        const secs = totalSec % 60
+        return isZh()
+          ? (secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分`)
+          : (secs > 0 ? `${mins}m ${secs}s` : `${mins}m`)
+      }
+      return isZh() ? `${totalSec} 秒` : `${totalSec}s`
+    }
+
     function StatusPill(props) {
       const state = useStore(props.store)
       const selection = state && state.current
@@ -676,11 +711,13 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null)
       const [usage, setUsage] = React.useState(null)
       const [telemetry, setTelemetry] = React.useState(null)
+      const [cache, setCache] = React.useState(null)
       const [status, setStatus] = React.useState(null)
       const [quota, setQuota] = React.useState(null)
       const [error, setError] = React.useState(null)
       const [open, setOpen] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
+      const [now, setNow] = React.useState(() => Date.now())
 
       const refresh = React.useCallback(async (warm) => {
         setBusy(true)
@@ -693,6 +730,8 @@ window.__ModuleLoader__.load({
           ])
           setUsage(usagePayload ? usagePayload.session : null)
           setTelemetry(usagePayload && usagePayload.telemetry ? usagePayload.telemetry : null)
+          setCache(usagePayload && usagePayload.cache ? usagePayload.cache : null)
+          setNow(Date.now())
           setStatus(statusPayload || (usagePayload ? usagePayload.status : null))
           setQuota(quotaPayload || (usagePayload ? usagePayload.quota : null))
           setError(null)
@@ -706,9 +745,23 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!active) { setOpen(false); return undefined }
         void refresh(false)
-        const timer = setInterval(() => { void refresh(false) }, 30_000)
+        const timer = setInterval(() => { void refresh(false) }, 10_000)
+        if (timer && typeof timer.unref === 'function') timer.unref()
         return () => clearInterval(timer)
       }, [active, refresh])
+
+      const cacheExpiresMs = cache && typeof cache.expiresAt === 'string' ? Date.parse(cache.expiresAt) : NaN
+      const hasCacheInfo = Number.isFinite(cacheExpiresMs)
+      const cacheRemainingMs = hasCacheInfo ? cacheExpiresMs - now : null
+      const cacheActive = cacheRemainingMs !== null && cacheRemainingMs > 0
+      const cacheLow = cacheActive && cacheRemainingMs < 60_000
+
+      React.useEffect(() => {
+        if (!active || !cacheActive) return undefined
+        const timer = setInterval(() => { setNow(Date.now()) }, 1_000)
+        if (timer && typeof timer.unref === 'function') timer.unref()
+        return () => clearInterval(timer)
+      }, [active, cacheActive])
 
       React.useEffect(() => {
         if (!open) return undefined
@@ -778,10 +831,21 @@ window.__ModuleLoader__.load({
           : hasSessionTotal
             ? `${t('Session tokens', '本会话用量')}: ${tokens(usage.totalTokens)}`
             : null,
+        !error && !missingCli && !signedOut && cacheActive
+          ? `${t('Prompt cache', '缓存有效')}: ${formatCacheDetailed(cacheRemainingMs)}`
+          : null,
         signedOut ? t('Add an account in Settings → Devin', '请在「设置 → Devin」添加账号') : null,
         error ? error : null,
       ].filter(Boolean)
       const title = titleParts.join(' · ')
+      const showCapsuleCache = !error && !missingCli && !signedOut && cacheActive
+      const cacheRowValue = hasCacheInfo
+        ? (cacheActive
+          ? h('span', {
+            style: cacheLow ? { color: 'var(--dsw-alias-state-warn-primary)', fontWeight: 500 } : undefined,
+          }, formatCacheDetailed(cacheRemainingMs))
+          : h('span', { style: { opacity: 0.68 } }, t('Expired', '已过期')))
+        : null
 
       return h('span', { ref: rootRef, className: 'devin-status-pill', style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
         h('button', {
@@ -798,7 +862,16 @@ window.__ModuleLoader__.load({
               fontWeight: 500,
               color: error || missingCli ? 'var(--dsw-alias-state-error-primary)' : signedOut ? 'var(--dsw-alias-state-warn-primary)' : 'inherit',
             },
-          }, pillMetric)),
+          }, pillMetric),
+          showCapsuleCache ? h('span', {
+            className: 'dsh-dv-cache-pill',
+            style: {
+              fontWeight: 400,
+              marginLeft: -2,
+              opacity: cacheLow ? 1 : 0.78,
+              color: cacheLow ? 'var(--dsw-alias-state-warn-primary)' : 'inherit',
+            },
+          }, `· ${formatCacheCompact(cacheRemainingMs)}`) : null),
         open ? h('div', {
           role: 'dialog',
           'aria-label': t('Devin ACP status', 'Devin ACP 状态'),
@@ -833,7 +906,8 @@ window.__ModuleLoader__.load({
               label: t('Status', '状态'),
               value: `${stateLabel(effectiveState)}${status && status.shortVersion && status.shortVersion !== 'unknown' ? ` · v${status.shortVersion}` : ''}`,
             }),
-            servingAccount ? h(PopoverRow, { label: t('Account', '账号'), value: accountTitle(servingAccount) }) : null),
+            servingAccount ? h(PopoverRow, { label: t('Account', '账号'), value: accountTitle(servingAccount) }) : null,
+            !hasTokens && cacheRowValue !== null ? h(PopoverRow, { label: t('Prompt cache', '缓存有效'), value: cacheRowValue }) : null),
           quota ? h('div', {
             style: {
               marginTop: 8,
@@ -878,6 +952,10 @@ window.__ModuleLoader__.load({
             telemetry && telemetry.decodeMs > 0 && telemetry.decodeTokens > 0 ? h(PopoverRow, {
               label: t('Speed', '输出速度'),
               value: `${formatTpsNumber(telemetry.decodeTokens / (telemetry.decodeMs / 1_000))} tok/s`,
+            }) : null,
+            cacheRowValue !== null ? h(PopoverRow, {
+              label: t('Prompt cache', '缓存有效'),
+              value: cacheRowValue,
             }) : null) : null,
           signedOut ? h('div', {
             style: {

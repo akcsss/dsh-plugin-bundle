@@ -11,7 +11,7 @@ import type { InvocationDescriptor, TypertCodec } from '@deepseek-ai/dsh-typert-
 import { MAX_ACCOUNT_REMARK, isAccountId } from './accounts.ts'
 import { CONFIG_VERSION, asEngineMode, asModeSelector, asPermissionPolicy, type AccountProfile } from './config.ts'
 import type { DevinQuotaStatus } from './quota.ts'
-import type { AccountStatus, DevinRuntime, DevinStatus, LiveOverrides, LoginResult, LoginTicket, SessionUsage } from './runtime.ts'
+import type { AccountStatus, DevinCacheStatus, DevinRuntime, DevinStatus, LiveOverrides, LoginResult, LoginTicket, SessionUsage } from './runtime.ts'
 import type { DevinTurnTelemetry, StepWindowHint } from './session-db.ts'
 
 /** Package name used for Typert descriptor identities. */
@@ -36,6 +36,7 @@ export interface UsageRequest {
 export interface UsageResponse {
   session: SessionUsage | null
   telemetry: DevinTurnTelemetry | null
+  cache?: DevinCacheStatus | null
   status: DevinStatus
   quota: DevinQuotaStatus
 }
@@ -380,9 +381,11 @@ export class DevinRemote extends TypertRemoteService {
     const { sessionId, hints } = parseUsageRequest(request)
     const telemetry = this.options.runtime.sessionTelemetry(sessionId, hints)
     const session = this.options.runtime.usage(sessionId) ?? null
+    const cache = this.options.runtime.cacheStatus(sessionId, telemetry, session)
     return {
       session,
       telemetry,
+      cache,
       status: this.options.runtime.status(),
       quota: this.options.runtime.quotaStatus(session?.accountId),
     }

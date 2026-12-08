@@ -121,6 +121,7 @@ export function readDevinSessionTelemetry(dbPath, devinSessionId, afterRowId = 0
         if (rows.length === 0)
             return undefined;
         const calls = new Map();
+        const callTimestamps = new Map();
         const toolStarts = new Map();
         const toolEnds = new Map();
         for (const row of rows) {
@@ -143,10 +144,12 @@ export function readDevinSessionTelemetry(dbPath, devinSessionId, afterRowId = 0
             const metrics = meta?.metrics !== null && typeof meta?.metrics === 'object' && !Array.isArray(meta?.metrics)
                 ? meta.metrics
                 : undefined;
+            const ts = parseTimestampMs(meta?.created_at) ?? parseTimestampMs(row.created_at);
             if (requestId !== undefined && metrics !== undefined) {
                 calls.set(requestId, metrics);
+                if (ts !== undefined)
+                    callTimestamps.set(requestId, ts);
             }
-            const ts = parseTimestampMs(meta?.created_at) ?? parseTimestampMs(row.created_at);
             if (ts !== undefined && Array.isArray(cm.tool_calls)) {
                 for (const tc of cm.tool_calls) {
                     if (tc === null || typeof tc !== 'object')
@@ -180,10 +183,12 @@ export function readDevinSessionTelemetry(dbPath, devinSessionId, afterRowId = 0
         let cacheReadTokens = 0;
         let cacheWriteTokens = 0;
         let latestPrompt;
+        let cacheCreation1hTokens;
         for (const m of calls.values()) {
             const inTok = finiteNonNeg(m.input_tokens) ?? 0;
             const crTok = finiteNonNeg(m.cache_read_tokens) ?? 0;
             const cwTok = finiteNonNeg(m.cache_creation_tokens) ?? 0;
+            const c1hTok = finiteNonNeg(m.cache_creation_1h_tokens);
             const outTok = finiteNonNeg(m.output_tokens) ?? 0;
             const totMs = finiteNonNeg(m.total_time_ms) ?? 0;
             const ttft = finiteNonNeg(m.ttft_ms);
@@ -203,6 +208,12 @@ export function readDevinSessionTelemetry(dbPath, devinSessionId, afterRowId = 0
                 decodeTokens += outTok;
             }
             latestPrompt = { inputTokens: inTok, outputTokens: outTok, cacheReadTokens: crTok, cacheWriteTokens: cwTok };
+            cacheCreation1hTokens = c1hTok !== undefined && c1hTok > 0 ? c1hTok : undefined;
+        }
+        let lastCallAtMs = 0;
+        for (const ts of callTimestamps.values()) {
+            if (ts > lastCallAtMs)
+                lastCallAtMs = ts;
         }
         return {
             steps: calls.size,
@@ -216,6 +227,8 @@ export function readDevinSessionTelemetry(dbPath, devinSessionId, afterRowId = 0
             outputTokens,
             cacheReadTokens,
             cacheWriteTokens,
+            ...(lastCallAtMs > 0 ? { lastCallAtMs } : {}),
+            ...(cacheCreation1hTokens !== undefined ? { cacheCreation1hTokens } : {}),
             ...(latestPrompt !== undefined ? { latestPrompt } : {}),
         };
     }
@@ -262,6 +275,11 @@ export function mergeDevinTelemetry(items) {
         out.outputTokens += item.outputTokens;
         out.cacheReadTokens += item.cacheReadTokens;
         out.cacheWriteTokens += item.cacheWriteTokens;
+        if (item.lastCallAtMs !== undefined && item.lastCallAtMs > (out.lastCallAtMs ?? 0)) {
+            out.lastCallAtMs = item.lastCallAtMs;
+        }
+        if (item.cacheCreation1hTokens !== undefined)
+            out.cacheCreation1hTokens = item.cacheCreation1hTokens;
         if (item.latestPrompt !== undefined)
             out.latestPrompt = item.latestPrompt;
     }

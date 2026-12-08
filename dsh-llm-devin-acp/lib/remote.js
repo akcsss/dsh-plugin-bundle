@@ -325,9 +325,11 @@ export class DevinRemote extends TypertRemoteService {
         const { sessionId, hints } = parseUsageRequest(request);
         const telemetry = this.options.runtime.sessionTelemetry(sessionId, hints);
         const session = this.options.runtime.usage(sessionId) ?? null;
+        const cache = this.options.runtime.cacheStatus(sessionId, telemetry, session);
         return {
             session,
             telemetry,
+            cache,
             status: this.options.runtime.status(),
             quota: this.options.runtime.quotaStatus(session?.accountId),
         };

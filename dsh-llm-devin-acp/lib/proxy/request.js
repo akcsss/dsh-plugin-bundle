@@ -1,16 +1,41 @@
 /**
- * Build one stateless `GetChatMessage` request from a DSH generation request.
+ * Build `GetChatMessage` and `GetCliModelConfigs` requests for the Devin client.
  *
- * Every call resends the full history with fresh message, trajectory, cascade,
- * and execution ids. Tool descriptions go into the system prompt: the upstream
- * treats the tool-definition description field as a classification hint, so that
- * field is the tool name and natural-language schema annotations are stripped.
- * Images are attached only on the current turn; earlier images become a text
- * placeholder, which is what the server accepts.
+ * Proxy chat calls preserve per-session trajectory/cascade/fingerprint identity
+ * and deterministic per-message UUIDs so consecutive steps keep warm KV-cache
+ * affinity on the upstream replica. Tool descriptions go into the system prompt:
+ * the upstream treats the tool-definition description field as a classification
+ * hint, so that field is the tool name and natural-language schema annotations
+ * are stripped. Images are attached only on the current turn; earlier images
+ * become a text placeholder, which is what the server accepts.
  * @module dsh-llm-devin-acp/proxy/request
  */
-import { randomBytes, randomUUID } from 'node:crypto';
-import { boolField, doubleField, finishMessage, messageField, stringField, varintField } from "./proto.js";
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { boolField, doubleField, fieldMap, finishMessage, messageField, stringField, stringValue, submessage, varintField, varintValue, } from "./proto.js";
+/** Connect path for CLI model configs (includes per-model cache keepalive TTLs). */
+export const CLI_MODEL_CONFIGS_PATH = '/exa.api_server_pb.ApiServerService/GetCliModelConfigs';
+/** Default prompt cache TTL (5 minutes) when the server configures no keepalive interval. */
+export const DEFAULT_PROMPT_CACHE_TTL_MS = 300_000;
+/** Extended prompt cache TTL (1 hour) when upstream reports 1h cache creation tokens. */
+export const EXTENDED_1H_CACHE_TTL_MS = 3_600_000;
+/**
+ * Create a fresh sticky proxy session identity.
+ * @returns random fingerprint, trajectory id, and cascade id.
+ */
+export function createProxySession() {
+    return {
+        fingerprint: randomBytes(FINGERPRINT_BYTES).toString('hex'),
+        trajectoryId: randomUUID(),
+        cascadeId: randomUUID(),
+    };
+}
+function stableMessageUuid(seed) {
+    const bytes = createHash('sha256').update(seed).digest().subarray(0, 16);
+    bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+    bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
 /** Client identity reported in request metadata, matching the official CLI. */
 export const CLIENT_IDE = 'chisel';
 /** Fallback client version when the local CLI has not been probed. */
@@ -191,7 +216,7 @@ function encodeMetadata(into, input, fingerprint) {
     into.push(...stringField(1, CLIENT_IDE), ...stringField(2, version), ...stringField(3, input.apiKey), ...stringField(4, 'en'), ...stringField(5, input.platform), ...stringField(7, version), ...stringField(12, CLIENT_IDE), ...stringField(31, fingerprint));
 }
 function encodePrompt(into, prompt) {
-    into.push(...stringField(1, randomUUID()), ...varintField(2, prompt.source), ...stringField(3, prompt.text));
+    into.push(...stringField(1, prompt.id), ...varintField(2, prompt.source), ...stringField(3, prompt.text));
     for (const call of prompt.toolCalls) {
         into.push(...messageField(6, nested => {
             nested.push(...stringField(1, call.id), ...stringField(2, call.name), ...stringField(3, call.argumentsJson));
@@ -240,16 +265,24 @@ export async function encodeChatRequest(input) {
         const message = messages[index];
         if (message === undefined || message.role === 'system')
             continue;
+        const promptIndex = prompts.length;
         const blocks = message.content;
         const attach = index >= turnStart && message.role !== 'assistant';
         const { images, failed } = await imagesOf(blocks, input.resolveImage, attach);
         const text = textOf(blocks, attach);
         const withFailure = failed ? (text.length > 0 ? `${text}\n${UNREADABLE_IMAGE}` : UNREADABLE_IMAGE) : text;
+        const rawId = message.id;
+        const assistantCalls = message.role === 'assistant' ? toolCallsOf(blocks) : [];
+        const toolCallId = message.role === 'tool' ? String(message.toolCallId) : '';
+        const promptId = stableMessageUuid(typeof rawId === 'string' && rawId.length > 0
+            ? `msg:${rawId}`
+            : JSON.stringify([promptIndex, message.role, withFailure, assistantCalls, toolCallId]));
         if (message.role === 'assistant') {
             prompts.push({
+                id: promptId,
                 source: SOURCE_ASSISTANT,
                 text: withFailure,
-                toolCalls: toolCallsOf(blocks),
+                toolCalls: assistantCalls,
                 toolCallId: '',
                 isError: false,
                 images: [],
@@ -258,10 +291,11 @@ export async function encodeChatRequest(input) {
         }
         else if (message.role === 'tool') {
             prompts.push({
+                id: promptId,
                 source: SOURCE_TOOL,
                 text: withFailure,
                 toolCalls: [],
-                toolCallId: String(message.toolCallId),
+                toolCallId,
                 isError: message.isError === true,
                 images,
                 thinking: '',
@@ -269,6 +303,7 @@ export async function encodeChatRequest(input) {
         }
         else {
             prompts.push({
+                id: promptId,
                 source: SOURCE_USER,
                 text: withFailure,
                 toolCalls: [],
@@ -279,8 +314,9 @@ export async function encodeChatRequest(input) {
             });
         }
     }
-    const fingerprint = randomBytes(FINGERPRINT_BYTES).toString('hex');
-    const trajectoryId = randomUUID();
+    const fingerprint = input.session?.fingerprint ?? randomBytes(FINGERPRINT_BYTES).toString('hex');
+    const trajectoryId = input.session?.trajectoryId ?? randomUUID();
+    const cascadeId = input.session?.cascadeId ?? randomUUID();
     const bytes = [];
     bytes.push(...messageField(1, nested => { encodeMetadata(nested, input, fingerprint); }), ...stringField(2, systemPromptOf(input.options, tools, systemTexts)));
     for (const prompt of prompts)
@@ -289,8 +325,53 @@ export async function encodeChatRequest(input) {
     bytes.push(...messageField(8, encodeConfiguration));
     for (const tool of tools)
         bytes.push(...messageField(10, nested => { encodeTool(nested, tool); }));
-    bytes.push(...messageField(15, nested => { encodeTrajectory(nested, trajectoryId); }), ...stringField(16, randomUUID()), ...varintField(20, PLANNER_MODE_DEFAULT), ...stringField(21, input.modelUid), ...stringField(22, randomUUID()));
+    bytes.push(...messageField(15, nested => { encodeTrajectory(nested, trajectoryId); }), ...stringField(16, cascadeId), ...varintField(20, PLANNER_MODE_DEFAULT), ...stringField(21, input.modelUid), ...stringField(22, randomUUID()));
     return finishMessage(bytes);
+}
+/**
+ * Decode per-model prompt-cache keepalive intervals (`client_traits.cache_keepalive.ping_interval_seconds`)
+ * from a `GetCliModelConfigs` protobuf response.
+ * @param data - raw protobuf payload from `GetCliModelConfigs`.
+ * @returns map of model uid / base slug to cache TTL in milliseconds.
+ */
+export function parseCliModelCacheTtls(data) {
+    const out = {};
+    if (data.length === 0)
+        return out;
+    let root;
+    try {
+        root = fieldMap(data);
+    }
+    catch {
+        return out;
+    }
+    for (const entry of root.get(1) ?? []) {
+        if (entry.bytes === undefined)
+            continue;
+        try {
+            const cfg = fieldMap(entry.bytes);
+            const traits = submessage(cfg, 35);
+            const keepalive = traits === undefined ? undefined : submessage(traits, 1);
+            const rawSeconds = keepalive === undefined ? undefined : varintValue(keepalive, 2);
+            if (rawSeconds === undefined)
+                continue;
+            const seconds = Number(rawSeconds);
+            if (!Number.isFinite(seconds) || seconds <= 0)
+                continue;
+            const ttlMs = seconds * 1_000;
+            const uid = stringValue(cfg, 22)?.trim() ?? '';
+            if (uid.length > 0)
+                out[uid] = ttlMs;
+            const info = submessage(cfg, 23);
+            const slug = (info === undefined ? undefined : stringValue(info, 23))?.trim() ?? '';
+            if (slug.length > 0 && out[slug] === undefined)
+                out[slug] = ttlMs;
+        }
+        catch {
+            // Skip malformed entry and continue decoding the remaining catalog.
+        }
+    }
+    return out;
 }
 /**
  * Encode the unary `GetCascadeModelConfigs` request (metadata only).

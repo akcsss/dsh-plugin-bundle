@@ -10,12 +10,12 @@
 |---|---|
 | 进程 | 每个账号一个 `devin acp --process-model in-process` 进程，由 `ctx.subprocess` 拉起，与官方二进制直接通信；沙盒账号的 `XDG_DATA_HOME` / `XDG_CONFIG_HOME` 与登录助手一致，指向 `<home>/accounts/<id>/` 私有目录 |
 | 认证 | `devin acp` 在 ACP 模式下不使用 CLI 自己保存的登录态，要求宿主逐连接认证。插件按官方宿主的方式调用 `authenticate`（`methodId: "windsurf-api-key"`，`_meta: { api_key, api_server_url }`），密钥读自该账号自己的 `credentials.toml` |
-| 协议 | `native` 走 ACP v1 over stdio。`proxy` 走 Connect-RPC `ApiServerService/GetChatMessage`，认证头是 `Basic <windsurf_api_key>-<windsurf_api_key>` |
+| 协议 | `native` 走 ACP v1 over stdio。`proxy` 走 Connect-RPC `ApiServerService/GetChatMessage`，认证头是 `Basic <windsurf_api_key>-<windsurf_api_key>`，同一会话复用稳定的 `trajectory_id` / `cascade_id` / 设备指纹与确定性消息 ID 以保持上游 KV-Cache 粘滞命中 |
 | 工具 | `native` 由 Devin agent 在工作目录里执行读取、编辑与命令。`proxy` 把工具调用交回 DSH，权限仍跟随输入框旁的 DSH 预设 |
 | 引擎 | 设置里的「引擎」从下一条消息起生效。默认「ACP」（`native`，运行本机 `devin acp` 并由 Devin 执行工具）。「反代」（`proxy`）不启动 `devin acp`；没有安装 CLI 时，已保存的 API Key 仍可发请求，工具交回 DSH 执行。Fusion 组合在反代里改用主模型。Adaptive 不是聊天接口能直接调用的模型，需要改选具体模型 |
 | 模型目录 | 每个账号的 `session/new` 返回实时 `model` 选项（单个账号实测 169 个模型：61 个普通模型 + 108 个 Fusion 组合，目录随账号订阅不同）；插件用一次性探测会话读取目录，读完立即 `session/close` + `session/delete`，目录持久化到 `<home>/catalog.json`，重启后直接显示。列表优先沿用 ACP 提供的独立模型顺序，Adaptive、默认 SWE-2 和 Fusion 组合排在后面 |
 | 思考强度 | Devin 每个模型只列一次，选项值末尾带该模型的默认思考强度（`claude-opus-5-5-medium`），其余强度通过随模型变化的 `thought_level` 选项切换。插件以去掉默认强度后缀的模型 ID（`claude-opus-5-5`）发布模型，并把 `thought_level` 映射为 DSH 推理等级（`none` → Off，其余同名），默认等级取模型自身默认值；Fusion 组合保留原 ID。目录读取完成后，插件在后台用一个已删除的探测会话逐个选中尚未记录强度的模型（对外可用模型优先），结果写入 `catalog.json` 的 `thoughtLevels`，之后只补探新出现的模型 |
-| Web UI | 设置页提供 Devin 状态卡片（状态/版本、额度、引擎切换、对外可用模型、账号池）；输入框旁提供 Devin 状态胶囊（含本会话服务账号与周额度）。会话模式与工具权限不再单独设置，直接跟随输入框旁 DSH 原生权限预设 |
+| Web UI | 设置页提供 Devin 状态卡片（状态/版本、额度、引擎切换、对外可用模型、账号池）；输入框旁提供 Devin 状态胶囊（含本会话服务账号、周额度与基于 `GetCliModelConfigs` 缓存保活窗口的实时缓存过期倒计时）。会话模式与工具权限不再单独设置，直接跟随输入框旁 DSH 原生权限预设 |
 
 ## 安装
 

@@ -813,6 +813,96 @@ test('StatusPill highlights sign-in required state and hides token section when 
   view.unmount()
 })
 
+test('StatusPill shows live prompt-cache countdown on capsule body and popover, warning under 60s and Expired after TTL', async () => {
+  const future45s = new Date(FIXED_NOW + 45_000).toISOString()
+  const live = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      usage: async ({ sessionId }) => ({
+        session: {
+          sessionId,
+          model: 'swe-2-1',
+          mode: 'proxy',
+          accountId: 'default',
+          inputTokens: 53_241,
+          outputTokens: 6_053,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          totalTokens: 59_294,
+          contextTokens: 31_600,
+          turns: 2,
+          updatedAt: new Date(FIXED_NOW - 255_000).toISOString(),
+        },
+        cache: {
+          expiresAt: future45s,
+          ttlMs: 300_000,
+          updatedAt: new Date(FIXED_NOW - 255_000).toISOString(),
+          source: 'default',
+          model: 'swe-2-1',
+        },
+        status: makeDefaultStatus(),
+      }),
+    },
+  })
+  const liveSlot = live.registered.get('conversation.input.right')
+  const liveView = live.mount(liveSlot.Component, liveSlot.meta.inject('session-cache-live'))
+  await flush()
+
+  const button = findOne(liveView.tree, (node) => node.tag === 'button')
+  const capsuleText = textOf(button)
+  assert.equal(capsuleText, '31.6K· 45s', 'capsule body shows context and compact seconds countdown')
+  const cacheSpan = findOne(button, (node) => node.props?.className === 'dsh-dv-cache-pill')
+  assert.ok(cacheSpan)
+  assert.equal(cacheSpan.props.style.color, 'var(--dsw-alias-state-warn-primary)', 'under 60s highlights in warning color')
+  assert.match(button.props.title, /缓存有效: 45 秒/)
+
+  button.props.onClick()
+  await flush()
+  const dialogText = textOf(findOne(liveView.tree, (node) => node.props && node.props.role === 'dialog'))
+  assert.match(dialogText, /缓存有效45 秒/)
+  liveView.unmount()
+
+  const expired = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      usage: async ({ sessionId }) => ({
+        session: {
+          sessionId,
+          model: 'swe-2-1',
+          mode: 'proxy',
+          accountId: 'default',
+          inputTokens: 10_000,
+          outputTokens: 1_000,
+          reasoningTokens: 0,
+          cacheReadTokens: 0,
+          totalTokens: 11_000,
+          contextTokens: 10_000,
+          turns: 1,
+          updatedAt: new Date(FIXED_NOW - 400_000).toISOString(),
+        },
+        cache: {
+          expiresAt: new Date(FIXED_NOW - 10_000).toISOString(),
+          ttlMs: 300_000,
+          updatedAt: new Date(FIXED_NOW - 400_000).toISOString(),
+          source: 'default',
+          model: 'swe-2-1',
+        },
+        status: makeDefaultStatus(),
+      }),
+    },
+  })
+  const expSlot = expired.registered.get('conversation.input.right')
+  const expView = expired.mount(expSlot.Component, expSlot.meta.inject('session-cache-expired'))
+  await flush()
+  const expBtn = findOne(expView.tree, (node) => node.tag === 'button')
+  assert.equal(textOf(expBtn), '10K', 'expired cache hides countdown from capsule body')
+  expBtn.props.onClick()
+  await flush()
+  const expDialogText = textOf(findOne(expView.tree, (node) => node.props && node.props.role === 'dialog'))
+  assert.match(expDialogText, /缓存有效已过期/)
+  expView.unmount()
+})
+
 test('ModelParameterRows is no longer registered in the composer model menu', async () => {
   const { registered } = loadClientPlugin({ language: 'en-US' })
   assert.equal(
