@@ -1284,3 +1284,177 @@ test('DevinActivityPill and DevinUsagePill display real Devin telemetry and fall
   assert.match(textOf(nonDevinAct.tree), /50 tok\/s/)
   nonDevinAct.unmount()
 })
+
+test('FusionPanel manages custom Proxy Fusion presets and official ACP Fusion pairings, and StatusPill splits Lead/Sidekick usage', async () => {
+  // 1. Proxy mode: create, toggle, edit, and delete a custom Fusion preset
+  const proxyHarness = loadClientPlugin({
+    language: 'zh-CN',
+    initialStatus: {
+      engineMode: 'proxy',
+      fusionPresets: [],
+    },
+  })
+  const proxySlot = proxyHarness.registered.get('settings.section')
+  const proxyView = proxyHarness.mount(proxySlot.Component, proxySlot.meta.inject())
+  await flush()
+
+  const panelProxy = findOne(proxyView.tree, (node) => node.props?.['data-dv-fusion-panel'] === 'proxy')
+  assert.ok(panelProxy, 'Proxy FusionPanel mounts when engineMode is proxy')
+  assert.match(textOf(panelProxy), /Proxy Fusion 自定义组合/)
+  assert.match(textOf(panelProxy), /尚未添加自定义组合/)
+
+  findOne(panelProxy, (node) => node.tag === 'button' && textOf(node) === '新建组合').props.onClick()
+  await flush()
+  const modal = () => findOne(proxyView.tree, (node) => node.props?.['data-dv-fusion-modal'] === 'true')
+  assert.ok(modal())
+  findOne(modal(), (node) => node.tag === 'input' && node.props['aria-label'] === '组合名称').props.onChange({ target: { value: 'Sonnet + SWE' } })
+  findOne(modal(), (node) => node.tag === 'select' && node.props['aria-label'] === '主模型').props.onChange({ target: { value: 'claude-sonnet-4-6' } })
+  findOne(modal(), (node) => node.tag === 'select' && node.props['aria-label'] === '主模型思考强度').props.onChange({ target: { value: 'high' } })
+  findOne(modal(), (node) => node.tag === 'select' && node.props['aria-label'] === '副手模型').props.onChange({ target: { value: 'swe-1-6-fast' } })
+  findOne(modal(), (node) => node.tag === 'input' && node.props['aria-label'] === '副手最大步数').props.onChange({ target: { value: '6' } })
+  findOne(modal(), (node) => node.tag === 'textarea').props.onChange({ target: { value: 'Run tests' } })
+  await flush()
+
+  const dialog = findOne(proxyView.tree, (node) => node.props?.role === 'dialog')
+  findOne(dialog, (node) => node.tag === 'button' && textOf(node) === '保存组合').props.onClick()
+  await flush()
+  await flush()
+
+  assert.deepEqual(proxyHarness.configureCalls.at(-1), {
+    fusionPresets: [{
+      id: '',
+      name: 'Sonnet + SWE',
+      leadModel: 'claude-sonnet-4-6',
+      leadEffort: 'high',
+      sidekickModel: 'swe-1-6-fast',
+      maxSidekickSteps: 6,
+      sidekickPrompt: 'Run tests',
+      enabled: true,
+    }],
+  })
+
+  // Render an existing preset card and test toggle + edit + remove
+  proxyView.unmount()
+  const seededProxy = loadClientPlugin({
+    language: 'zh-CN',
+    initialStatus: {
+      engineMode: 'proxy',
+      fusionPresets: [{
+        id: 'custom-fusion-sonnet-swe',
+        name: 'Sonnet + SWE',
+        leadModel: 'claude-sonnet-4-6',
+        leadEffort: 'high',
+        sidekickModel: 'swe-1-6-fast',
+        maxSidekickSteps: 6,
+        enabled: true,
+      }],
+    },
+  })
+  const seededView = seededProxy.mount(seededProxy.registered.get('settings.section').Component, seededProxy.registered.get('settings.section').meta.inject())
+  await flush()
+  const card = findOne(seededView.tree, (node) => node.props?.['data-dv-fusion'] === 'custom-fusion-sonnet-swe')
+  assert.ok(card)
+  findOne(card, (node) => node.tag === 'button' && textOf(node) === '停用').props.onClick()
+  await flush()
+  assert.equal(seededProxy.configureCalls.at(-1).fusionPresets[0].enabled, false)
+  findOne(card, (node) => node.tag === 'button' && textOf(node) === '删除').props.onClick()
+  await flush()
+  assert.deepEqual(seededProxy.configureCalls.at(-1).fusionPresets, [])
+  seededView.unmount()
+
+  // 2. Native ACP mode: official Fusion Lead + Sidekick quick-add selector
+  const officialStatus = makeDefaultStatus()
+  const officialModels = [
+    ...officialStatus.availableModels,
+    {
+      id: 'fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium',
+      name: 'Fusion (Claude Opus 5.5 Medium + SWE-2.1 Medium)',
+      rawName: 'Fusion (Claude Opus 5.5 Medium + SWE-2.1 Medium)',
+      family: 'fusion',
+      tier: 'flagship',
+      summary: 'Official Fusion',
+      contextWindow: 1_000_000,
+      efforts: [],
+      enabled: false,
+    },
+  ]
+  const nativeHarness = loadClientPlugin({
+    language: 'zh-CN',
+    initialStatus: {
+      engineMode: 'native',
+      visibleModels: ['swe-1-6'],
+      availableModels: officialModels,
+      models: officialModels.filter(m => m.id === 'swe-1-6'),
+    },
+  })
+  const nativeSlot = nativeHarness.registered.get('settings.section')
+  const nativeView = nativeHarness.mount(nativeSlot.Component, nativeSlot.meta.inject())
+  await flush()
+  const nativePanel = findOne(nativeView.tree, (node) => node.props?.['data-dv-fusion-panel'] === 'native')
+  assert.ok(nativePanel)
+  findOne(nativePanel, (node) => node.tag === 'button' && textOf(node) === '添加到模型列表').props.onClick()
+  await flush()
+  assert.deepEqual(nativeHarness.configureCalls.at(-1), {
+    visibleModels: ['swe-1-6', 'fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium'],
+  })
+  nativeView.unmount()
+
+  // 3. StatusPill popover renders Lead and Sidekick usage split when session.fusion exists
+  const pillHarness = loadClientPlugin({
+    language: 'zh-CN',
+    remoteService: {
+      usage: async () => ({
+        session: {
+          sessionId: 'sess-fusion-ui',
+          model: 'custom-fusion-sonnet-swe',
+          mode: 'proxy',
+          accountId: 'default',
+          inputTokens: 4_000,
+          outputTokens: 1_000,
+          reasoningTokens: 0,
+          cacheReadTokens: 15_000,
+          totalTokens: 20_000,
+          contextTokens: 12_000,
+          billedTokens: 20_000,
+          internalCalls: 4,
+          turns: 2,
+          updatedAt: new Date(FIXED_NOW).toISOString(),
+          fusion: {
+            presetId: 'custom-fusion-sonnet-swe',
+            presetName: 'Sonnet + SWE',
+            leadModel: 'claude-opus-5-5',
+            sidekickModel: 'swe-2-1',
+            leadInputTokens: 2_000,
+            leadOutputTokens: 500,
+            leadCacheReadTokens: 7_500,
+            leadTurns: 2,
+            sidekickInputTokens: 2_000,
+            sidekickOutputTokens: 500,
+            sidekickCacheReadTokens: 7_500,
+            sidekickTurns: 2,
+          },
+        },
+        telemetry: null,
+        cache: {
+          expiresAt: new Date(FIXED_NOW + 240_000).toISOString(),
+          ttlMs: 300_000,
+          updatedAt: new Date(FIXED_NOW).toISOString(),
+          source: 'default',
+          model: 'claude-opus-5-5',
+        },
+        status: makeDefaultStatus({ engineMode: 'proxy' }),
+        quota: null,
+      }),
+    },
+  })
+  const pillSlot = pillHarness.registered.get('conversation.input.right')
+  const pillView = pillHarness.mount(pillSlot.Component, pillSlot.meta.inject('sess-fusion-ui'))
+  await flush()
+  await flush()
+  findOne(pillView.tree, (node) => node.tag === 'button').props.onClick()
+  await flush()
+  const popoverText = textOf(findOne(pillView.tree, (node) => node.props?.role === 'dialog'))
+  assert.match(popoverText, /主模型.*claude-opus-5-5.*10K.*2 次/)
+  assert.match(popoverText, /副手.*swe-2-1.*10K.*2 次.*50%/)
+  pillView.unmount()
+})

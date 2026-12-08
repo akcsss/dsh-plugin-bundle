@@ -1048,6 +1048,16 @@ window.__ModuleLoader__.load({
       '.dsh-dv-acc-step:disabled{opacity:.4;cursor:default}',
       '.dsh-dv-acc-number{width:64px;height:30px;text-align:center;font-variant-numeric:tabular-nums}',
       '.dsh-dv-acc-start{margin-right:auto}',
+      '.dsh-dv-select{box-sizing:border-box;width:100%;height:32px;min-width:0;padding:4px 8px;border-radius:var(--dsw-radius-sm);border:0.5px solid var(--dsw-alias-border-l4, color-mix(in srgb, currentColor 22%, transparent));background:var(--dsw-alias-bg-layer-3, transparent);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;line-height:20px;outline:none}',
+      '.dsh-dv-select:focus-visible{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent)}',
+      '.dsh-dv-fusion{display:flex;flex-direction:column;gap:10px}',
+      '.dsh-dv-fusion-card{display:flex;flex-direction:column;gap:8px;padding:12px 16px;border:0.5px solid var(--dsw-alias-settings-card-stroke, color-mix(in srgb, currentColor 14%, transparent));border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-settings-card-fill, transparent)}',
+      '.dsh-dv-fusion-field{display:flex;flex-direction:column;gap:5px;min-width:0}',
+      '.dsh-dv-fusion-textarea{width:100%;min-height:66px;resize:vertical;padding:6px 8px;font-family:inherit;line-height:1.45}',
+      '.dsh-dv-fusion-chips{display:flex;flex-wrap:wrap;gap:6px}',
+      '.dsh-dv-fusion-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:11px;line-height:18px;background:var(--dsw-alias-bg-module-platform, color-mix(in srgb, currentColor 6%, transparent));color:var(--dsw-alias-label-primary)}',
+      '.dsh-dv-fusion-chip-rm{border:0;padding:0 2px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;font:inherit;font-size:13px;line-height:1}',
+      '@media(hover:hover){.dsh-dv-fusion-chip-rm:hover{color:var(--dsw-alias-state-error-primary)}}',
       '.dsh-dv-dock-anchor{display:inline-flex;min-width:0;font-size:calc(var(--dsh-content-font-size-secondary, 13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary, 0px))}',
       '.dsh-dv-dock-pill{display:inline-flex;align-items:center;gap:6px;box-sizing:border-box;max-width:100%;padding:1px 8px;border:none;border-radius:var(--dsw-radius-sm, 6px);background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-variant-numeric:tabular-nums;line-height:inherit;white-space:nowrap}',
       '.dsh-dv-dock-pill svg{width:14px;height:14px;flex:none}',
@@ -1437,6 +1447,15 @@ window.__ModuleLoader__.load({
       const hasSessionTotal = usage && Number(usage.totalTokens) > 0
       const hasTokens = hasContext || billedTokens > 0 || hasSessionTotal
       const showBilling = billedTokens > 0 && (internalCalls > 1 || (hasContext && billedTokens > contextTokens))
+      const fusionUsage = usage && usage.fusion && typeof usage.fusion === 'object' ? usage.fusion : null
+      const fusionLeadTokens = fusionUsage
+        ? ((Number(fusionUsage.leadInputTokens) || 0) + (Number(fusionUsage.leadOutputTokens) || 0) + (Number(fusionUsage.leadCacheReadTokens) || 0))
+        : 0
+      const fusionSidekickTokens = fusionUsage
+        ? ((Number(fusionUsage.sidekickInputTokens) || 0) + (Number(fusionUsage.sidekickOutputTokens) || 0) + (Number(fusionUsage.sidekickCacheReadTokens) || 0))
+        : 0
+      const fusionTotalTokens = fusionLeadTokens + fusionSidekickTokens
+      const fusionSidekickPct = fusionTotalTokens > 0 ? Math.round((fusionSidekickTokens / fusionTotalTokens) * 100) : 0
       const servingAccount = usage && status && Array.isArray(status.accounts)
         ? (status.accounts.filter((row) => row && row.id === usage.accountId)[0] || null)
         : null
@@ -1584,6 +1603,14 @@ window.__ModuleLoader__.load({
               label: t('Session total', '本会话合计'),
               value: `${tokens(usage.totalTokens)} (${usage.turns || 1} ${t('turns', '轮')})`,
             }),
+            fusionUsage ? h(PopoverRow, {
+              label: t('Lead', '主模型'),
+              value: `${fusionUsage.leadModel} · ${tokens(fusionLeadTokens)} (${Number(fusionUsage.leadTurns) || 0} ${t('calls', '次')})`,
+            }) : null,
+            fusionUsage ? h(PopoverRow, {
+              label: t('Sidekick', '副手'),
+              value: `${fusionUsage.sidekickModel} · ${tokens(fusionSidekickTokens)} (${Number(fusionUsage.sidekickTurns) || 0} ${t('calls', '次')}${fusionSidekickPct > 0 ? ` · ${fusionSidekickPct}%` : ''})`,
+            }) : null,
             telemetry && telemetry.decodeMs > 0 && telemetry.decodeTokens > 0 ? h(PopoverRow, {
               label: t('Speed', '输出速度'),
               value: `${formatTpsNumber(telemetry.decodeTokens / (telemetry.decodeMs / 1_000))} tok/s`,
@@ -2183,6 +2210,351 @@ window.__ModuleLoader__.load({
         }))
     }
 
+    const parseOfficialFusionId = (id) => {
+      if (typeof id !== 'string' || !id.startsWith('fusion-')) return null
+      const marker = '-sidekick-'
+      const idx = id.indexOf(marker, 'fusion-'.length)
+      if (idx <= 'fusion-'.length) return null
+      const lead = id.slice('fusion-'.length, idx).trim()
+      const sidekick = id.slice(idx + marker.length).trim()
+      return lead && sidekick ? { lead, sidekick } : null
+    }
+
+    const EFFORT_CHOICES = () => [
+      { value: '', label: t('Auto / default', '自动 / 默认') },
+      { value: 'off', label: t('Off', '关闭') },
+      { value: 'minimal', label: t('Minimal', '极简') },
+      { value: 'low', label: t('Low', '低') },
+      { value: 'medium', label: t('Medium', '中') },
+      { value: 'high', label: t('High', '高') },
+      { value: 'xhigh', label: t('Extra High', '超高') },
+      { value: 'max', label: t('Max', '最大') },
+    ]
+
+    function FusionPresetModal(props) {
+      if (!props.open || !props.draft) return h(Modal, { open: false, onClose: props.onClose, title: '' })
+      const draft = props.draft
+      const busy = props.busy === true
+      const models = props.models
+      const footer = [
+        h(SmallButton, { key: 'cancel', className: 'dsh-dv-btn-tall', disabled: busy, onClick: props.onClose }, t('Cancel', '取消')),
+        h(SmallButton, { key: 'save', variant: 'primary', className: 'dsh-dv-btn-tall', disabled: busy, onClick: props.onSave }, busy ? '…' : t('Save preset', '保存组合')),
+      ]
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) props.onClose() },
+        title: draft.id ? t(`Edit Fusion preset · ${draft.name || draft.id}`, `编辑 Fusion 组合 · ${draft.name || draft.id}`) : t('New Proxy Fusion preset', '新建 Proxy Fusion 自定义组合'),
+        closeLabel: t('Close', '关闭'),
+        className: 'dsh-dv-acc-modal',
+        footer,
+      },
+      h('div', { className: 'dsh-dv-acc-editor', 'data-dv-fusion-modal': 'true' },
+        h('div', { className: 'dsh-dv-fusion-field' },
+          h('span', { className: 'dsh-dv-acc-stat-label' }, t('Display name', '组合名称')),
+          h('input', {
+            type: 'text',
+            className: 'dsh-dv-input dsh-dv-acc-field',
+            value: draft.name,
+            maxLength: 80,
+            'aria-label': t('Fusion preset name', '组合名称'),
+            placeholder: t('Optional (auto-named from Lead + Sidekick)', '可选，留空自动按主副模型命名'),
+            disabled: busy,
+            onChange: (e) => props.onChange({ name: e && e.target ? e.target.value : '' }),
+          })),
+        h('div', { className: 'dsh-dv-acc-grid2' },
+          h('div', { className: 'dsh-dv-acc-stat' },
+            h('span', { className: 'dsh-dv-acc-stat-label' }, t('Lead planner', '主模型（规划 / 审校）')),
+            h('select', {
+              className: 'dsh-dv-select',
+              'aria-label': t('Lead model', '主模型'),
+              value: draft.leadModel,
+              disabled: busy,
+              onChange: (e) => props.onChange({ leadModel: e && e.target ? e.target.value : '' }),
+            }, ...models.map((m) => h('option', { key: m.id, value: m.id }, `${m.name || m.id} (${m.id})`))),
+            h('select', {
+              className: 'dsh-dv-select',
+              'aria-label': t('Lead effort', '主模型思考强度'),
+              value: draft.leadEffort || '',
+              disabled: busy,
+              onChange: (e) => props.onChange({ leadEffort: e && e.target ? e.target.value : '' }),
+            }, ...EFFORT_CHOICES().map((opt) => h('option', { key: opt.value, value: opt.value }, `${t('Effort', '思考')}: ${opt.label}`)))),
+          h('div', { className: 'dsh-dv-acc-stat' },
+            h('span', { className: 'dsh-dv-acc-stat-label' }, t('Sidekick executor', '副手模型（工具执行）')),
+            h('select', {
+              className: 'dsh-dv-select',
+              'aria-label': t('Sidekick model', '副手模型'),
+              value: draft.sidekickModel,
+              disabled: busy,
+              onChange: (e) => props.onChange({ sidekickModel: e && e.target ? e.target.value : '' }),
+            }, ...models.map((m) => h('option', { key: m.id, value: m.id }, `${m.name || m.id} (${m.id})`))),
+            h('select', {
+              className: 'dsh-dv-select',
+              'aria-label': t('Sidekick effort', '副手思考强度'),
+              value: draft.sidekickEffort || '',
+              disabled: busy,
+              onChange: (e) => props.onChange({ sidekickEffort: e && e.target ? e.target.value : '' }),
+            }, ...EFFORT_CHOICES().map((opt) => h('option', { key: opt.value, value: opt.value }, `${t('Effort', '思考')}: ${opt.label}`))))),
+        h('div', { className: 'dsh-dv-fusion-field' },
+          h('span', { className: 'dsh-dv-acc-stat-label' }, t('Max Sidekick steps per delegation (1–30)', '单次委派副手最大步数（1–30）')),
+          h('input', {
+            type: 'number',
+            min: 1,
+            max: 30,
+            className: 'dsh-dv-input dsh-dv-acc-number',
+            'aria-label': t('Max Sidekick steps', '副手最大步数'),
+            value: String(draft.maxSidekickSteps || 12),
+            disabled: busy,
+            onChange: (e) => props.onChange({ maxSidekickSteps: clampInt(e && e.target ? e.target.value : 12, 1, 30, 12) }),
+          })),
+        h('div', { className: 'dsh-dv-fusion-field' },
+          h('span', { className: 'dsh-dv-acc-stat-label' }, t('Extra Sidekick instructions (optional)', '副手补充提示词（可选）')),
+          h('textarea', {
+            className: 'dsh-dv-input dsh-dv-fusion-textarea',
+            rows: 3,
+            maxLength: 1000,
+            'aria-label': t('Sidekick prompt', '副手补充提示词'),
+            placeholder: t('e.g. Always run unit tests before summarizing.', '例如：修改后先运行相关单测再返回摘要。'),
+            value: draft.sidekickPrompt || '',
+            disabled: busy,
+            onChange: (e) => props.onChange({ sidekickPrompt: e && e.target ? e.target.value : '' }),
+          })),
+        props.error ? h('div', { role: 'alert', className: 'dsh-dv-acc-alert' }, props.error) : null))
+    }
+
+    function FusionPanel(props) {
+      const status = props.status
+      const isProxy = status && status.engineMode === 'proxy'
+      const available = status && Array.isArray(status.availableModels) ? status.availableModels : []
+      const [modalOpen, setModalOpen] = React.useState(false)
+      const [draft, setDraft] = React.useState(null)
+      const [saving, setSaving] = React.useState(false)
+      const [panelError, setPanelError] = React.useState(null)
+      const [selectedLead, setSelectedLead] = React.useState('')
+      const [selectedSidekick, setSelectedSidekick] = React.useState('')
+
+      const report = (next) => { if (next && typeof next === 'object' && typeof props.onStatus === 'function') props.onStatus(next) }
+      const busy = props.disabled === true || saving
+
+      if (isProxy) {
+        const presets = Array.isArray(status.fusionPresets) ? status.fusionPresets : []
+        const candidateModels = available.filter((m) => m && m.family !== 'fusion' && typeof m.id === 'string')
+        const modelPool = candidateModels.length > 0 ? candidateModels : [
+          { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+          { id: 'claude-fable-5-2', name: 'Claude Fable 5.2' },
+          { id: 'gpt-6-2-astra', name: 'GPT-6.2 Astra' },
+          { id: 'swe-2-1', name: 'SWE-2.1' },
+          { id: 'swe-2', name: 'SWE-2' },
+        ]
+        const defaultLead = (modelPool.find((m) => /opus|fable|gpt-6/i.test(m.id)) || modelPool[0]).id
+        const defaultSidekick = (modelPool.find((m) => /^swe-2-1|^swe-2/i.test(m.id)) || modelPool[modelPool.length - 1]).id
+
+        const savePresets = async (nextPresets) => {
+          setSaving(true)
+          setPanelError(null)
+          try {
+            const updated = await props.client.configure({ fusionPresets: nextPresets })
+            report(updated)
+            return updated
+          } catch (error) {
+            setPanelError(messageOf(error))
+            return null
+          } finally {
+            setSaving(false)
+          }
+        }
+
+        const openNew = () => {
+          setPanelError(null)
+          setDraft({
+            id: '',
+            name: '',
+            leadModel: defaultLead,
+            leadEffort: '',
+            sidekickModel: defaultSidekick,
+            sidekickEffort: '',
+            maxSidekickSteps: 12,
+            sidekickPrompt: '',
+            enabled: true,
+          })
+          setModalOpen(true)
+        }
+
+        const openEdit = (preset) => {
+          setPanelError(null)
+          setDraft({
+            id: preset.id,
+            name: preset.name || '',
+            leadModel: preset.leadModel || defaultLead,
+            leadEffort: preset.leadEffort || '',
+            sidekickModel: preset.sidekickModel || defaultSidekick,
+            sidekickEffort: preset.sidekickEffort || '',
+            maxSidekickSteps: preset.maxSidekickSteps || 12,
+            sidekickPrompt: preset.sidekickPrompt || '',
+            enabled: preset.enabled !== false,
+          })
+          setModalOpen(true)
+        }
+
+        const submitModal = async () => {
+          if (!draft) return
+          const clean = {
+            id: draft.id || '',
+            name: String(draft.name || '').trim(),
+            leadModel: draft.leadModel,
+            ...(draft.leadEffort ? { leadEffort: draft.leadEffort } : {}),
+            sidekickModel: draft.sidekickModel,
+            ...(draft.sidekickEffort ? { sidekickEffort: draft.sidekickEffort } : {}),
+            maxSidekickSteps: clampInt(draft.maxSidekickSteps, 1, 30, 12),
+            ...(String(draft.sidekickPrompt || '').trim() ? { sidekickPrompt: String(draft.sidekickPrompt).trim() } : {}),
+            enabled: draft.enabled !== false,
+          }
+          const nextList = draft.id
+            ? presets.map((p) => (p.id === draft.id ? clean : p))
+            : [...presets, clean]
+          const updated = await savePresets(nextList)
+          if (updated !== null) {
+            setModalOpen(false)
+            setDraft(null)
+          }
+        }
+
+        return h('div', { className: 'dsh-dv-fusion', 'data-dv-fusion-panel': 'proxy' },
+          h('div', { className: 'dsh-dv-acc-section-head' },
+            h('span', { className: 'dsh-dv-acc-section-title' }, t('Proxy Fusion presets', 'Proxy Fusion 自定义组合')),
+            h('span', { className: 'dsh-dv-stack' },
+              h('span', { className: 'dsh-dv-tag' }, `${presets.length}`),
+              h(SmallButton, { variant: 'primary', disabled: busy, onClick: openNew }, t('New preset', '新建组合')))),
+          presets.length > 0
+            ? h('div', { className: 'dsh-dv-acc-list' }, ...presets.map((preset) => h('div', {
+              key: preset.id,
+              className: 'dsh-dv-fusion-card',
+              'data-dv-fusion': preset.id,
+              style: preset.enabled === false ? { opacity: 0.68 } : undefined,
+            },
+            h('div', { className: 'dsh-dv-acc-head' },
+              h('div', { className: 'dsh-dv-acc-meta' },
+                h('div', { className: 'dsh-dv-acc-line' },
+                  h('span', { className: 'dsh-dv-acc-title', title: preset.name || preset.id }, preset.name || preset.id),
+                  h('span', { className: preset.enabled === false ? 'dsh-dv-acc-badge' : 'dsh-dv-acc-badge dsh-dv-acc-badge-on' },
+                    preset.enabled === false ? t('Disabled', '已停用') : t('Active', '已启用'))),
+                h('div', { className: 'dsh-dv-acc-sub' },
+                  h('span', null, `${preset.leadModel}${preset.leadEffort ? ` (${preset.leadEffort})` : ''} + ${preset.sidekickModel}${preset.sidekickEffort ? ` (${preset.sidekickEffort})` : ''}`),
+                  h('span', null, t(`≤${preset.maxSidekickSteps || 12} steps`, `≤${preset.maxSidekickSteps || 12} 步`)))),
+              h('div', { className: 'dsh-dv-acc-actions' },
+                h(SmallButton, {
+                  disabled: busy,
+                  onClick: () => void savePresets(presets.map((p) => (p.id === preset.id ? { ...p, enabled: p.enabled === false } : p))),
+                }, preset.enabled === false ? t('Enable', '启用') : t('Disable', '停用')),
+                h(SmallButton, { disabled: busy, onClick: () => openEdit(preset) }, t('Edit', '编辑')),
+                h(SmallButton, {
+                  variant: 'danger',
+                  disabled: busy,
+                  onClick: () => void savePresets(presets.filter((p) => p.id !== preset.id)),
+                }, t('Remove', '删除')))))))
+            : h('p', { className: 'dsh-dv-acc-empty' }, t('No custom Fusion preset yet. Pair any Lead model with an economical Sidekick while keeping all DSH tools and MCP servers.', '尚未添加自定义组合。可将任意主模型与经济/免费副手自由配对，并完整保留 DSH 工具与 MCP 能力。')),
+          panelError && !modalOpen ? h('div', { role: 'alert', className: 'dsh-dv-acc-alert' }, panelError) : null,
+          h(FusionPresetModal, {
+            open: modalOpen,
+            draft,
+            models: modelPool,
+            busy,
+            error: modalOpen ? panelError : null,
+            onClose: () => { if (!busy) { setModalOpen(false); setDraft(null); setPanelError(null) } },
+            onChange: (patch) => setDraft((prev) => ({ ...(prev || {}), ...patch })),
+            onSave: () => void submitModal(),
+          }))
+      }
+
+      const officialEntries = []
+      for (const m of available) {
+        if (!m || m.family !== 'fusion') continue
+        const pair = parseOfficialFusionId(m.id)
+        if (!pair) continue
+        officialEntries.push({ model: m, lead: pair.lead, sidekick: pair.sidekick })
+      }
+      if (officialEntries.length === 0) return null
+
+      const leads = []
+      for (const item of officialEntries) {
+        if (leads.indexOf(item.lead) < 0) leads.push(item.lead)
+      }
+      const activeLead = selectedLead && leads.includes(selectedLead) ? selectedLead : leads[0]
+      const sidekicksForLead = officialEntries.filter((item) => item.lead === activeLead)
+      const activeSidekickEntry = (selectedSidekick && sidekicksForLead.find((item) => item.sidekick === selectedSidekick))
+        || sidekicksForLead.find((item) => item.sidekick === 'swe-2-1-medium' || item.sidekick === 'swe-2-medium')
+        || sidekicksForLead[0]
+      const currentAllow = Array.isArray(status.visibleModels) ? status.visibleModels : []
+      const matchedOfficial = activeSidekickEntry ? activeSidekickEntry.model : null
+      const alreadyEnabled = matchedOfficial ? (currentAllow.length === 0 || currentAllow.includes(matchedOfficial.id)) : true
+      const enabledOfficial = currentAllow.length > 0
+        ? officialEntries.filter((item) => currentAllow.includes(item.model.id))
+        : []
+
+      const updateVisibleModels = async (nextList) => {
+        setSaving(true)
+        setPanelError(null)
+        try {
+          report(await props.client.configure({ visibleModels: nextList }))
+        } catch (error) {
+          setPanelError(messageOf(error))
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      return h('div', { className: 'dsh-dv-fusion', 'data-dv-fusion-panel': 'native' },
+        h('div', { className: 'dsh-dv-acc-section-head' },
+          h('span', { className: 'dsh-dv-acc-section-title' }, t('Official Fusion pairings (ACP)', '官方 Fusion 组合（ACP）')),
+          h('span', { className: 'dsh-dv-tag' },
+            currentAllow.length > 0
+              ? t(`${enabledOfficial.length} selected · ${officialEntries.length} total`, `已选 ${enabledOfficial.length} · 共 ${officialEntries.length} 个`)
+              : t(`All ${officialEntries.length} visible`, `全部 ${officialEntries.length} 个可用`))),
+        h('div', { className: 'dsh-dv-fusion-card' },
+          h('div', { className: 'dsh-dv-acc-grid2' },
+            h('div', { className: 'dsh-dv-fusion-field' },
+              h('span', { className: 'dsh-dv-acc-stat-label' }, t('Lead', '主模型')),
+              h('select', {
+                className: 'dsh-dv-select',
+                'aria-label': t('Official Fusion Lead', '官方 Fusion 主模型'),
+                value: activeLead,
+                disabled: busy,
+                onChange: (e) => { setSelectedLead(e && e.target ? e.target.value : '') },
+              }, ...leads.map((lead) => h('option', { key: lead, value: lead }, lead)))),
+            h('div', { className: 'dsh-dv-fusion-field' },
+              h('span', { className: 'dsh-dv-acc-stat-label' }, t('Official Sidekick', '官方副手')),
+              h('select', {
+                className: 'dsh-dv-select',
+                'aria-label': t('Official Fusion Sidekick', '官方 Fusion 副手'),
+                value: activeSidekickEntry ? activeSidekickEntry.sidekick : '',
+                disabled: busy,
+                onChange: (e) => { setSelectedSidekick(e && e.target ? e.target.value : '') },
+              }, ...sidekicksForLead.map((entry) => h('option', { key: entry.sidekick, value: entry.sidekick }, entry.sidekick))))),
+          h('div', { className: 'dsh-dv-acc-head' },
+            h('span', { className: 'dsh-dv-muted' },
+              currentAllow.length === 0
+                ? t('Model allowlist is unrestricted; all official pairings are available.', '模型列表当前未设白名单限制，全部官方组合均已可用。')
+                : (matchedOfficial ? matchedOfficial.name || matchedOfficial.id : '')),
+            h(SmallButton, {
+              variant: 'primary',
+              disabled: busy || !matchedOfficial || alreadyEnabled,
+              onClick: () => { if (matchedOfficial && !alreadyEnabled) void updateVisibleModels([...currentAllow, matchedOfficial.id]) },
+            }, alreadyEnabled ? t('Added', '已在列表') : t('Add to models', '添加到模型列表'))),
+          enabledOfficial.length > 0 ? h('div', { className: 'dsh-dv-fusion-chips' }, ...enabledOfficial.map((item) => h('span', {
+            key: item.model.id,
+            className: 'dsh-dv-fusion-chip',
+            title: item.model.id,
+          },
+          h('span', null, `${item.lead} + ${item.sidekick}`),
+          h('button', {
+            type: 'button',
+            className: 'dsh-dv-fusion-chip-rm',
+            disabled: busy,
+            'aria-label': t(`Remove ${item.model.id}`, `移除 ${item.model.id}`),
+            onClick: () => void updateVisibleModels(currentAllow.filter((id) => id !== item.model.id)),
+          }, '×')))) : null,
+          panelError ? h('div', { role: 'alert', className: 'dsh-dv-acc-alert' }, panelError) : null))
+    }
+
     function SettingsCard(props) {
       const [status, setStatus] = React.useState(null)
       const [quota, setQuota] = React.useState(null)
@@ -2288,6 +2660,7 @@ window.__ModuleLoader__.load({
             disabled: busy,
             onStatus: adoptStatus,
           }) : null,
+          status && !missingCli ? h(FusionPanel, { status, client: props.client, disabled: busy, onStatus: adoptStatus }) : null,
           status && !missingCli ? h(AccountsPanel, { status, client: props.client, onStatus: adoptStatus }) : null),
         error ? h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, error) : null)
     }

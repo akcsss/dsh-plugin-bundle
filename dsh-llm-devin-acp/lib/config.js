@@ -23,6 +23,43 @@ export const PERMISSION_POLICIES = ['ask-dsh', 'auto-allow', 'auto-deny'];
  * `proxy` calls `GetChatMessage` with the account key and lets DSH run every tool.
  */
 export const ENGINE_MODES = ['native', 'proxy'];
+export const CUSTOM_FUSION_PREFIX = 'custom-fusion-';
+export const DEFAULT_MAX_SIDEKICK_STEPS = 12;
+export const MAX_FUSION_PRESETS = 32;
+export const MAX_SIDEKICK_PROMPT_CHARS = 1000;
+const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/;
+/**
+ * Whether `id` is a valid custom proxy-Fusion identifier (`custom-fusion-...`).
+ * @param id - candidate identifier.
+ * @returns true when valid.
+ */
+export function isCustomFusionId(id) {
+    return CUSTOM_FUSION_RE.test(id);
+}
+/**
+ * Derive a unique valid `custom-fusion-<slug>` id from a name or model pair.
+ * @param raw - seed label.
+ * @param existingIds - ids already taken in the configuration.
+ * @returns a unique id matching {@link isCustomFusionId}.
+ */
+export function slugifyFusionPresetId(raw, existingIds) {
+    const baseSlug = raw
+        .toLowerCase()
+        .replace(/^custom-fusion-/, '')
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^[^a-z0-9]+|[-._]+$/g, '')
+        .slice(0, 40) || 'preset';
+    const candidate = `${CUSTOM_FUSION_PREFIX}${baseSlug}`;
+    if (!existingIds.has(candidate) && isCustomFusionId(candidate))
+        return candidate;
+    for (let i = 2; i < 1000; i += 1) {
+        const suffix = `-${String(i)}`;
+        const numbered = `${CUSTOM_FUSION_PREFIX}${baseSlug.slice(0, Math.max(1, 50 - suffix.length))}${suffix}`;
+        if (!existingIds.has(numbered) && isCustomFusionId(numbered))
+            return numbered;
+    }
+    return `${CUSTOM_FUSION_PREFIX}${Date.now().toString(36)}`;
+}
 function maybeVolatile(schema) {
     const candidate = schema;
     return typeof candidate.volatile === 'function' ? candidate.volatile() : schema;
@@ -53,6 +90,17 @@ export const Config = z.object({
     permissionPolicy: maybeVolatile(z.union(PERMISSION_POLICIES).default('ask-dsh')),
     contextWindow: maybeVolatile(z.number().step(1).min(0).default(0)),
     visibleModels: maybeVolatile(z.array(z.string()).default([])),
+    fusionPresets: maybeVolatile(z.array(z.object({
+        id: z.string().default(''),
+        name: z.string().default(''),
+        leadModel: z.string().default(''),
+        leadEffort: z.string().default(''),
+        sidekickModel: z.string().default(''),
+        sidekickEffort: z.string().default(''),
+        maxSidekickSteps: z.number().step(1).min(1).max(30).default(DEFAULT_MAX_SIDEKICK_STEPS),
+        sidekickPrompt: z.string().default(''),
+        enabled: z.boolean().default(true),
+    })).default([])),
     quotaEnabled: z.boolean().default(true),
     quotaRefreshMs: maybeVolatile(z.number().step(1).min(5_000).max(86_400_000).default(120_000)),
     maxLiveSessions: z.number().step(1).min(1).max(64).default(8),

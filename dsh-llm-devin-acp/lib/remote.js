@@ -6,7 +6,8 @@
  */
 import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import { MAX_ACCOUNT_REMARK, isAccountId } from "./accounts.js";
-import { CONFIG_VERSION, asEngineMode, asModeSelector, asPermissionPolicy } from "./config.js";
+import { EFFORTS } from "./catalog.js";
+import { CONFIG_VERSION, CUSTOM_FUSION_PREFIX, DEFAULT_MAX_SIDEKICK_STEPS, MAX_FUSION_PRESETS, MAX_SIDEKICK_PROMPT_CHARS, asEngineMode, asModeSelector, asPermissionPolicy, isCustomFusionId, } from "./config.js";
 /** Package name used for Typert descriptor identities. */
 export const PACKAGE_NAME = 'dsh-llm-devin-acp';
 /** Cordis service key and wire namespace. */
@@ -165,6 +166,79 @@ function parseVisibleModels(value) {
     }
     return ids;
 }
+function parseFusionModelRef(value, label) {
+    if (typeof value !== 'string')
+        throw new TypeError(`Invalid devin ${label}`);
+    const clean = value.trim();
+    if (clean.length === 0 || clean.length > 120 || /[\u0000-\u001f\u007f]/.test(clean)) {
+        throw new TypeError(`Invalid devin ${label}`);
+    }
+    if (clean.startsWith(CUSTOM_FUSION_PREFIX) || clean.startsWith('fusion-')) {
+        throw new TypeError(`Invalid devin ${label}: nested Fusion models are not supported`);
+    }
+    return clean;
+}
+function parseFusionEffort(value, label) {
+    if (value === undefined)
+        return undefined;
+    if (typeof value !== 'string')
+        throw new TypeError(`Invalid devin ${label}`);
+    const clean = value.trim();
+    if (clean.length === 0)
+        return '';
+    if (!EFFORTS.includes(clean))
+        throw new TypeError(`Invalid devin ${label}`);
+    return clean;
+}
+function parseFusionPreset(value, index) {
+    const label = `configure request.fusionPresets[${String(index)}]`;
+    const record = recordOf(value, label);
+    const rawId = record.id === undefined ? '' : record.id;
+    if (typeof rawId !== 'string')
+        throw new TypeError(`Invalid devin ${label}.id`);
+    const id = rawId.trim();
+    if (id.length > 0 && !isCustomFusionId(id))
+        throw new TypeError(`Invalid devin ${label}.id`);
+    const rawName = record.name === undefined ? '' : record.name;
+    if (typeof rawName !== 'string' || [...rawName.trim()].length > 80 || /[\u0000-\u001f\u007f]/.test(rawName)) {
+        throw new TypeError(`Invalid devin ${label}.name: use a single line of at most 80 characters`);
+    }
+    if (record.enabled !== undefined && typeof record.enabled !== 'boolean') {
+        throw new TypeError(`Invalid devin ${label}.enabled`);
+    }
+    const leadModel = parseFusionModelRef(record.leadModel, `${label}.leadModel`);
+    const sidekickModel = parseFusionModelRef(record.sidekickModel, `${label}.sidekickModel`);
+    const leadEffort = parseFusionEffort(record.leadEffort, `${label}.leadEffort`);
+    const sidekickEffort = parseFusionEffort(record.sidekickEffort, `${label}.sidekickEffort`);
+    let maxSidekickSteps = DEFAULT_MAX_SIDEKICK_STEPS;
+    if (record.maxSidekickSteps !== undefined) {
+        if (typeof record.maxSidekickSteps !== 'number'
+            || !Number.isInteger(record.maxSidekickSteps)
+            || record.maxSidekickSteps < 1
+            || record.maxSidekickSteps > 30) {
+            throw new TypeError(`Invalid devin ${label}.maxSidekickSteps`);
+        }
+        maxSidekickSteps = record.maxSidekickSteps;
+    }
+    let sidekickPrompt;
+    if (record.sidekickPrompt !== undefined) {
+        if (typeof record.sidekickPrompt !== 'string' || [...record.sidekickPrompt.trim()].length > MAX_SIDEKICK_PROMPT_CHARS) {
+            throw new TypeError(`Invalid devin ${label}.sidekickPrompt: use at most ${String(MAX_SIDEKICK_PROMPT_CHARS)} characters`);
+        }
+        sidekickPrompt = record.sidekickPrompt.trim();
+    }
+    return {
+        id,
+        name: rawName.trim(),
+        leadModel,
+        ...(leadEffort !== undefined ? { leadEffort } : {}),
+        sidekickModel,
+        ...(sidekickEffort !== undefined ? { sidekickEffort } : {}),
+        maxSidekickSteps,
+        ...(sidekickPrompt !== undefined ? { sidekickPrompt } : {}),
+        enabled: record.enabled !== false,
+    };
+}
 /**
  * Validate a `configure` request payload.
  * @param value - raw wire payload.
@@ -224,6 +298,12 @@ export function parseConfigureRequest(value) {
     }
     if (record.visibleModels !== undefined) {
         out.visibleModels = parseVisibleModels(record.visibleModels);
+    }
+    if (record.fusionPresets !== undefined) {
+        if (!Array.isArray(record.fusionPresets) || record.fusionPresets.length > MAX_FUSION_PRESETS) {
+            throw new TypeError('Invalid devin configure request.fusionPresets');
+        }
+        out.fusionPresets = record.fusionPresets.map(parseFusionPreset);
     }
     if (record.accounts !== undefined) {
         if (!Array.isArray(record.accounts) || record.accounts.length > 64)
@@ -371,6 +451,9 @@ export class DevinRemote extends TypertRemoteService {
         if (patch.accounts !== undefined) {
             stored.accounts = this.options.runtime.storedAccounts();
             stored.configVersion = CONFIG_VERSION;
+        }
+        if (patch.fusionPresets !== undefined) {
+            stored.fusionPresets = this.options.runtime.storedFusionPresets();
         }
         await this.persist(stored);
         return status;
