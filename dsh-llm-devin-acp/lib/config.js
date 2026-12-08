@@ -24,7 +24,7 @@ export const PERMISSION_POLICIES = ['ask-dsh', 'auto-allow', 'auto-deny'];
  */
 export const ENGINE_MODES = ['native', 'proxy'];
 export const CUSTOM_FUSION_PREFIX = 'custom-fusion-';
-export const DEFAULT_MAX_SIDEKICK_STEPS = 12;
+export const DEFAULT_MAX_SIDEKICK_STEPS = 0;
 export const MAX_FUSION_PRESETS = 32;
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000;
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -97,7 +97,7 @@ export const Config = z.object({
         leadEffort: z.string().default(''),
         sidekickModel: z.string().default(''),
         sidekickEffort: z.string().default(''),
-        maxSidekickSteps: z.number().step(1).min(1).max(30).default(DEFAULT_MAX_SIDEKICK_STEPS),
+        maxSidekickSteps: z.number().step(1).min(0).max(100).default(DEFAULT_MAX_SIDEKICK_STEPS),
         sidekickPrompt: z.string().default(''),
         enabled: z.boolean().default(true),
     })).default([])),

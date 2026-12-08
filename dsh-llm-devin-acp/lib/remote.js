@@ -214,8 +214,8 @@ function parseFusionPreset(value, index) {
     if (record.maxSidekickSteps !== undefined) {
         if (typeof record.maxSidekickSteps !== 'number'
             || !Number.isInteger(record.maxSidekickSteps)
-            || record.maxSidekickSteps < 1
-            || record.maxSidekickSteps > 30) {
+            || record.maxSidekickSteps < 0
+            || record.maxSidekickSteps > 100) {
             throw new TypeError(`Invalid devin ${label}.maxSidekickSteps`);
         }
         maxSidekickSteps = record.maxSidekickSteps;
@@ -234,7 +234,7 @@ function parseFusionPreset(value, index) {
         ...(leadEffort !== undefined ? { leadEffort } : {}),
         sidekickModel,
         ...(sidekickEffort !== undefined ? { sidekickEffort } : {}),
-        maxSidekickSteps,
+        ...(maxSidekickSteps > 0 ? { maxSidekickSteps } : {}),
         ...(sidekickPrompt !== undefined ? { sidekickPrompt } : {}),
         enabled: record.enabled !== false,
     };

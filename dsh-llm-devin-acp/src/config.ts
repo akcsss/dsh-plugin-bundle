@@ -58,7 +58,7 @@ export interface AccountProfile {
 }
 
 export const CUSTOM_FUSION_PREFIX = 'custom-fusion-'
-export const DEFAULT_MAX_SIDEKICK_STEPS = 12
+export const DEFAULT_MAX_SIDEKICK_STEPS = 0
 export const MAX_FUSION_PRESETS = 32
 export const MAX_SIDEKICK_PROMPT_CHARS = 1000
 const CUSTOM_FUSION_RE = /^custom-fusion-[a-z0-9][a-z0-9._-]{0,63}$/
@@ -77,7 +77,7 @@ export interface FusionPreset {
   sidekickModel: string
   /** Optional Sidekick reasoning effort override (`''` uses model default). */
   sidekickEffort?: string
-  /** Maximum Sidekick tool steps per delegation (`1..30`). */
+  /** Maximum Sidekick tool steps per delegation (`0` = automatic unlimited, `1..100` caps steps). */
   maxSidekickSteps?: number
   /** Optional extra instruction appended to the Sidekick system prompt. */
   sidekickPrompt?: string
@@ -205,7 +205,7 @@ export const Config: z<Config> = z.object({
     leadEffort: z.string().default(''),
     sidekickModel: z.string().default(''),
     sidekickEffort: z.string().default(''),
-    maxSidekickSteps: z.number().step(1).min(1).max(30).default(DEFAULT_MAX_SIDEKICK_STEPS),
+    maxSidekickSteps: z.number().step(1).min(0).max(100).default(DEFAULT_MAX_SIDEKICK_STEPS),
     sidekickPrompt: z.string().default(''),
     enabled: z.boolean().default(true),
   })).default([])),

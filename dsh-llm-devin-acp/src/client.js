@@ -1661,18 +1661,6 @@ window.__ModuleLoader__.load({
               onChange: (e) => props.onChange({ sidekickEffort: e && e.target ? e.target.value : '' }),
             }, ...EFFORT_CHOICES().map((opt) => h('option', { key: opt.value, value: opt.value }, `${t('Effort', '思考')}: ${opt.label}`))))),
         h('div', { className: 'dsh-dv-fusion-field' },
-          h('span', { className: 'dsh-dv-acc-stat-label' }, t('Max Sidekick steps per delegation (1–30)', '单次委派副手最大步数（1–30）')),
-          h('input', {
-            type: 'number',
-            min: 1,
-            max: 30,
-            className: 'dsh-dv-input dsh-dv-acc-number',
-            'aria-label': t('Max Sidekick steps', '副手最大步数'),
-            value: String(draft.maxSidekickSteps || 12),
-            disabled: busy,
-            onChange: (e) => props.onChange({ maxSidekickSteps: clampInt(e && e.target ? e.target.value : 12, 1, 30, 12) }),
-          })),
-        h('div', { className: 'dsh-dv-fusion-field' },
           h('span', { className: 'dsh-dv-acc-stat-label' }, t('Extra Sidekick instructions (optional)', '副手补充提示词（可选）')),
           h('textarea', {
             className: 'dsh-dv-input dsh-dv-fusion-textarea',
@@ -1738,7 +1726,6 @@ window.__ModuleLoader__.load({
             leadEffort: '',
             sidekickModel: defaultSidekick,
             sidekickEffort: '',
-            maxSidekickSteps: 12,
             sidekickPrompt: '',
             enabled: true,
           })
@@ -1754,7 +1741,7 @@ window.__ModuleLoader__.load({
             leadEffort: preset.leadEffort || '',
             sidekickModel: preset.sidekickModel || defaultSidekick,
             sidekickEffort: preset.sidekickEffort || '',
-            maxSidekickSteps: preset.maxSidekickSteps || 12,
+            ...(preset.maxSidekickSteps > 0 ? { maxSidekickSteps: preset.maxSidekickSteps } : {}),
             sidekickPrompt: preset.sidekickPrompt || '',
             enabled: preset.enabled !== false,
           })
@@ -1770,7 +1757,7 @@ window.__ModuleLoader__.load({
             ...(draft.leadEffort ? { leadEffort: draft.leadEffort } : {}),
             sidekickModel: draft.sidekickModel,
             ...(draft.sidekickEffort ? { sidekickEffort: draft.sidekickEffort } : {}),
-            maxSidekickSteps: clampInt(draft.maxSidekickSteps, 1, 30, 12),
+            ...(draft.maxSidekickSteps > 0 ? { maxSidekickSteps: clampInt(draft.maxSidekickSteps, 1, 100, 12) } : {}),
             ...(String(draft.sidekickPrompt || '').trim() ? { sidekickPrompt: String(draft.sidekickPrompt).trim() } : {}),
             enabled: draft.enabled !== false,
           }
@@ -1804,8 +1791,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: preset.enabled === false ? 'dsh-dv-acc-badge' : 'dsh-dv-acc-badge dsh-dv-acc-badge-on' },
                     preset.enabled === false ? t('Disabled', '已停用') : t('Active', '已启用'))),
                 h('div', { className: 'dsh-dv-acc-sub' },
-                  h('span', null, `${preset.leadModel}${preset.leadEffort ? ` (${preset.leadEffort})` : ''} + ${preset.sidekickModel}${preset.sidekickEffort ? ` (${preset.sidekickEffort})` : ''}`),
-                  h('span', null, t(`≤${preset.maxSidekickSteps || 12} steps`, `≤${preset.maxSidekickSteps || 12} 步`)))),
+                  h('span', null, `${preset.leadModel}${preset.leadEffort ? ` (${preset.leadEffort})` : ''} + ${preset.sidekickModel}${preset.sidekickEffort ? ` (${preset.sidekickEffort})` : ''}`))),
               h('div', { className: 'dsh-dv-acc-actions' },
                 h(SmallButton, {
                   disabled: busy,

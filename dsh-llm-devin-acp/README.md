@@ -104,7 +104,7 @@ Desktop 使用 `--profile desktop`。安装后重启或刷新 DSH Web，在 **�
 | `permissionPolicy` | `ask-dsh` | 仅在请求没有 DSH runtime-context 时兜底的 `session/request_permission` 响应策略；正常对话按映射后的模式判定 |
 | `contextWindow` | `0` | 仅可通过 `cordis.patch.yml` 配置的全局上下文窗口覆盖（tokens，无 Web 设置界面）；`0` 自动按每个模型从 CLI 元数据 / ACP / 模型 ID 获取实际窗口 |
 | `visibleModels` | `[]` | 对外暴露模型白名单，留空暴露全部（支持在设置页在线勾选）。条目为模型 ID；写成带强度后缀的 Devin 选项值同样匹配 |
-| `fusionPresets` | `[]` | 反代模式（`proxy`）自定义 Fusion 组合列表，每项含 `id`（`custom-fusion-<slug>`，留空自动分配）、`name`、`leadModel`、`leadEffort`、`sidekickModel`、`sidekickEffort`、`maxSidekickSteps`（1–30，默认 12）、`sidekickPrompt`、`enabled`。可在「设置 → Devin」直接增删改启用 |
+| `fusionPresets` | `[]` | 反代模式（`proxy`）自定义 Fusion 组合列表，每项含 `id`（`custom-fusion-<slug>`，留空自动分配）、`name`、`leadModel`、`leadEffort`、`sidekickModel`、`sidekickEffort`、`sidekickPrompt`（可选副手补充提示词）、`maxSidekickSteps`（默认 `0`，全自动不限步数直达完成；需限制时可通过配置覆盖为 `1–100`）、`enabled`。可在「设置 → Devin」直接增删改启用 |
 | `maxLiveSessions` | `8` | 同时保留的 ACP 会话上限 |
 | `idleSessionTtlMs` | `1800000` | 空闲会话回收时间（ms） |
 | `idleProcessTtlMs` | `120000` | 账号无活跃会话时进程退出时间（ms） |

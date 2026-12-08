@@ -166,10 +166,13 @@ test('Fusion preset normalization, spec resolution, and parseConfigureRequest va
   assert.equal(normalized[0].id, 'custom-fusion-opus-swe')
   assert.equal(normalized[1].id, 'custom-fusion-opus-swe-2')
   assert.equal(normalized[0].maxSidekickSteps, 8)
+  assert.equal(normalized[1].maxSidekickSteps, undefined)
   assert.equal(normalized[0].sidekickPrompt, 'run tests')
 
   const customSpec = resolveFusionSpec('custom-fusion-opus-swe', normalized)
-  assert.ok(customSpec)
+  const autoSpec = resolveFusionSpec('custom-fusion-opus-swe-2', normalized)
+  assert.ok(customSpec && autoSpec)
+  assert.equal(autoSpec.maxSidekickSteps, 0)
   assert.equal(customSpec.custom, true)
   assert.equal(customSpec.leadModel, 'claude-opus-5-5')
   assert.equal(customSpec.leadEffort, 'high')
@@ -198,7 +201,10 @@ test('Fusion preset normalization, spec resolution, and parseConfigureRequest va
     fusionPresets: [{ id: '', name: 'Nested', leadModel: 'custom-fusion-x', sidekickModel: 'swe-2-1' }],
   }), /nested Fusion/)
   assert.throws(() => parseConfigureRequest({
-    fusionPresets: [{ id: '', name: 'Bad Steps', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1', maxSidekickSteps: 99 }],
+    fusionPresets: [{ id: '', name: 'Bad Steps', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1', maxSidekickSteps: 101 }],
+  }), /maxSidekickSteps/)
+  assert.throws(() => parseConfigureRequest({
+    fusionPresets: [{ id: '', name: 'Negative Steps', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1', maxSidekickSteps: -1 }],
   }), /maxSidekickSteps/)
   assert.throws(() => parseConfigureRequest({
     fusionPresets: [{ id: '', name: 'Too Long', leadModel: 'gpt-6-2-astra', sidekickModel: 'swe-2-1', sidekickPrompt: 'x'.repeat(1001) }],

@@ -1307,11 +1307,11 @@ test('FusionPanel manages custom Proxy Fusion presets and official ACP Fusion pa
   await flush()
   const modal = () => findOne(proxyView.tree, (node) => node.props?.['data-dv-fusion-modal'] === 'true')
   assert.ok(modal())
+  assert.equal(findOne(modal(), (node) => node.tag === 'input' && node.props['aria-label'] === '副手最大步数'), null, 'Sidekick runs automatically without manual step cap input')
   findOne(modal(), (node) => node.tag === 'input' && node.props['aria-label'] === '组合名称').props.onChange({ target: { value: 'Sonnet + SWE' } })
   findOne(modal(), (node) => node.tag === 'select' && node.props['aria-label'] === '主模型').props.onChange({ target: { value: 'claude-sonnet-4-6' } })
   findOne(modal(), (node) => node.tag === 'select' && node.props['aria-label'] === '主模型思考强度').props.onChange({ target: { value: 'high' } })
   findOne(modal(), (node) => node.tag === 'select' && node.props['aria-label'] === '副手模型').props.onChange({ target: { value: 'swe-1-6-fast' } })
-  findOne(modal(), (node) => node.tag === 'input' && node.props['aria-label'] === '副手最大步数').props.onChange({ target: { value: '6' } })
   findOne(modal(), (node) => node.tag === 'textarea').props.onChange({ target: { value: 'Run tests' } })
   await flush()
 
@@ -1327,7 +1327,6 @@ test('FusionPanel manages custom Proxy Fusion presets and official ACP Fusion pa
       leadModel: 'claude-sonnet-4-6',
       leadEffort: 'high',
       sidekickModel: 'swe-1-6-fast',
-      maxSidekickSteps: 6,
       sidekickPrompt: 'Run tests',
       enabled: true,
     }],

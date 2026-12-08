@@ -272,8 +272,8 @@ function parseFusionPreset(value: unknown, index: number): FusionPreset {
     if (
       typeof record.maxSidekickSteps !== 'number'
       || !Number.isInteger(record.maxSidekickSteps)
-      || record.maxSidekickSteps < 1
-      || record.maxSidekickSteps > 30
+      || record.maxSidekickSteps < 0
+      || record.maxSidekickSteps > 100
     ) {
       throw new TypeError(`Invalid devin ${label}.maxSidekickSteps`)
     }
@@ -293,7 +293,7 @@ function parseFusionPreset(value: unknown, index: number): FusionPreset {
     ...(leadEffort !== undefined ? { leadEffort } : {}),
     sidekickModel,
     ...(sidekickEffort !== undefined ? { sidekickEffort } : {}),
-    maxSidekickSteps,
+    ...(maxSidekickSteps > 0 ? { maxSidekickSteps } : {}),
     ...(sidekickPrompt !== undefined ? { sidekickPrompt } : {}),
     enabled: record.enabled !== false,
   }
