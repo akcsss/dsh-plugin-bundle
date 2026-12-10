@@ -15,7 +15,7 @@ function textOf(blocks) {
     }
     return parts.join('');
 }
-async function userContent(blocks, resolveImage) {
+async function userContent(blocks, supportsImage, resolveImage) {
     const parts = [];
     for (const block of blocks) {
         if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
@@ -25,6 +25,10 @@ async function userContent(blocks, resolveImage) {
             parts.push({ type: 'text', text: `[file: ${block.attachment?.name ?? 'attachment'}]` });
         }
         else if (block.type === 'image') {
+            if (!supportsImage) {
+                parts.push({ type: 'text', text: '[image omitted: model does not support images]' });
+                continue;
+            }
             const image = resolveImage === undefined ? undefined : await resolveImage(block).catch(() => undefined);
             if (image === undefined)
                 parts.push({ type: 'text', text: '[image]' });
@@ -35,8 +39,9 @@ async function userContent(blocks, resolveImage) {
                 });
         }
     }
-    if (parts.length === 1 && parts[0]?.type === 'text')
-        return parts[0].text;
+    if (parts.every(part => part.type === 'text')) {
+        return parts.map(part => String(part.text ?? '')).join('\n');
+    }
     return parts;
 }
 async function toolContent(blocks, isError, supportsToolImage, resolveImage) {
@@ -99,8 +104,12 @@ export async function projectChatRequest(input) {
         const blocks = message.content ?? [];
         if (message.role === 'system') {
             const text = textOf(blocks);
-            if (text.length > 0)
-                systemText = text;
+            if (text.length > 0) {
+                if (messages.length === 0 && systemText.length === 0)
+                    systemText = text;
+                else
+                    messages.push({ role: 'system', content: text });
+            }
             continue;
         }
         if (message.role === 'developer') {
@@ -142,7 +151,7 @@ export async function projectChatRequest(input) {
             messages.push(assistant);
             continue;
         }
-        const content = await userContent(blocks, input.resolveImage);
+        const content = await userContent(blocks, input.supportsImage !== false, input.resolveImage);
         if (content === '' || (Array.isArray(content) && content.length === 0))
             continue;
         messages.push({ role: 'user', content });

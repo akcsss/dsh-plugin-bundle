@@ -36,6 +36,7 @@ export interface ProjectInput {
   tools?: readonly { name?: string; description?: string; parameters?: Record<string, unknown>; deferLoading?: true }[]
   reasoningEffort?: string
   reasoningSpec?: DumateReasoningSpec
+  supportsImage?: boolean
   supportsToolImage?: boolean
   maxTokens?: number
   temperature?: number
@@ -53,7 +54,11 @@ function textOf(blocks: readonly LooseBlock[] | undefined): string {
   return parts.join('')
 }
 
-async function userContent(blocks: readonly LooseBlock[], resolveImage: ProjectInput['resolveImage']): Promise<unknown> {
+async function userContent(
+  blocks: readonly LooseBlock[],
+  supportsImage: boolean,
+  resolveImage: ProjectInput['resolveImage'],
+): Promise<unknown> {
   const parts: Record<string, unknown>[] = []
   for (const block of blocks) {
     if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
@@ -61,6 +66,10 @@ async function userContent(blocks: readonly LooseBlock[], resolveImage: ProjectI
     } else if (block.type === 'file') {
       parts.push({ type: 'text', text: `[file: ${block.attachment?.name ?? 'attachment'}]` })
     } else if (block.type === 'image') {
+      if (!supportsImage) {
+        parts.push({ type: 'text', text: '[image omitted: model does not support images]' })
+        continue
+      }
       const image = resolveImage === undefined ? undefined : await resolveImage(block).catch(() => undefined)
       if (image === undefined) parts.push({ type: 'text', text: '[image]' })
       else parts.push({
@@ -69,7 +78,9 @@ async function userContent(blocks: readonly LooseBlock[], resolveImage: ProjectI
       })
     }
   }
-  if (parts.length === 1 && parts[0]?.type === 'text') return parts[0].text
+  if (parts.every(part => part.type === 'text')) {
+    return parts.map(part => String(part.text ?? '')).join('\n')
+  }
   return parts
 }
 
@@ -134,7 +145,10 @@ export async function projectChatRequest(input: ProjectInput): Promise<Record<st
     const blocks = message.content ?? []
     if (message.role === 'system') {
       const text = textOf(blocks)
-      if (text.length > 0) systemText = text
+      if (text.length > 0) {
+        if (messages.length === 0 && systemText.length === 0) systemText = text
+        else messages.push({ role: 'system', content: text })
+      }
       continue
     }
     if (message.role === 'developer') {
@@ -171,7 +185,7 @@ export async function projectChatRequest(input: ProjectInput): Promise<Record<st
       messages.push(assistant)
       continue
     }
-    const content = await userContent(blocks, input.resolveImage)
+    const content = await userContent(blocks, input.supportsImage !== false, input.resolveImage)
     if (content === '' || (Array.isArray(content) && content.length === 0)) continue
     messages.push({ role: 'user', content })
   }

@@ -803,6 +803,7 @@ export class DumateRuntime {
             ...(options.tools === undefined ? {} : { tools: options.tools }),
             ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
             ...(model.reasoningSpec === undefined ? {} : { reasoningSpec: model.reasoningSpec }),
+            supportsImage: model.supportsImage,
             supportsToolImage: model.supportsToolImage,
             ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
             ...(options.temperature === undefined ? {} : { temperature: options.temperature }),

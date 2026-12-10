@@ -72,9 +72,9 @@ test('built-in roster is pruned to 15 unique/auto models leading with cheapest v
 })
 
 test('thinking normalization maps v41, levels (always/switchable), toggle, and non-reasoning models accurately', () => {
-  // DeepSeek V4.1 / V4 channel (`v41`)
+  // DeepSeek V4.1 / V4 channel (`v41`): explicit `reasoning_effort: "none"` required to disable
   const flashOff = normalizeDumateRequestBody({ model: 'deepseek-v41-flash', stream: true, reasoning_effort: 'off' })
-  assert.equal(flashOff.reasoning_effort, undefined)
+  assert.equal(flashOff.reasoning_effort, 'none')
   assert.deepEqual(flashOff.thinking, { type: 'disabled' })
   assert.equal(flashOff.enable_thinking, false)
   assert.deepEqual(flashOff.stream_options, { include_usage: true })
@@ -99,17 +99,22 @@ test('thinking normalization maps v41, levels (always/switchable), toggle, and n
   assert.equal(kimiMed.reasoning_effort, 'medium')
   assert.deepEqual(kimiMed.thinking, { type: 'enabled' })
   const kimiOff = normalizeDumateRequestBody({ model: 'kimi-k31', stream: true, reasoning_effort: 'off' })
-  assert.equal(kimiOff.reasoning_effort, undefined)
+  assert.equal(kimiOff.reasoning_effort, 'none')
   assert.deepEqual(kimiOff.thinking, { type: 'disabled' })
 
-  // Switchable toggle (`qwen38-flash`, `qwen4-max`)
+  // Switchable toggle (`qwen38-flash`, `qwen4-max`, `qwen3.5-35b-a3b`, `doubao-seed-2-0-pro`, `qwen3.8-max`, `kimi-k3`)
   const qwenOn = normalizeDumateRequestBody({ model: 'qwen4-max', stream: true, reasoning_effort: 'high' })
-  assert.equal(qwenOn.reasoning_effort, undefined)
+  assert.equal(qwenOn.reasoning_effort, 'high')
   assert.deepEqual(qwenOn.thinking, { type: 'enabled' })
   assert.equal(qwenOn.enable_thinking, true)
 
-  // Non-reasoning model (`qwen3.5-35b-a3b`)
-  const plain = normalizeDumateRequestBody({ model: 'qwen3.5-35b-a3b', stream: true, reasoning_effort: 'high' })
+  const qwen35Off = normalizeDumateRequestBody({ model: 'qwen3.5-35b-a3b', stream: true, reasoning_effort: 'off' })
+  assert.equal(qwen35Off.reasoning_effort, 'none')
+  assert.deepEqual(qwen35Off.thinking, { type: 'disabled' })
+  assert.equal(qwen35Off.enable_thinking, false)
+
+  // Unknown non-reasoning model ignores effort
+  const plain = normalizeDumateRequestBody({ model: 'unknown-plain-model', stream: true, reasoning_effort: 'high' })
   assert.equal(plain.reasoning_effort, undefined)
   assert.equal(plain.thinking, undefined)
 })
@@ -157,9 +162,13 @@ test('imports live /v1/models filtering internal/gated entries and exposes exact
   assert.equal(kimiResolved.reasoning?.defaultEffort, 'low')
 
   const qwen35Resolved = await adapter.resolveModel('dumate', 'qwen3.5-35b-a3b')
-  assert.equal(qwen35Resolved.reasoning, undefined)
+  assert.deepEqual(qwen35Resolved.reasoning?.efforts.map(e => e.id), ['off', 'high'])
+  assert.equal(qwen35Resolved.reasoning?.defaultEffort, 'off')
   assert.deepEqual(qwen35Resolved.inputModalities, ['text', 'image'])
   assert.equal(qwen35Resolved.defaultMaxTokens, 32_000)
+
+  assert.equal(filtered.find(m => m.id === 'qwen4-max')?.supportsToolImage, true)
+  assert.equal(filtered.find(m => m.id === 'kimi-k31')?.supportsToolImage, true)
 })
 
 test('projects tools, tool images when supported, and keeps a text-only user message as a string', async () => {
@@ -200,6 +209,25 @@ test('projects tools, tool images when supported, and keeps a text-only user mes
   assert.equal(Array.isArray(withToolImg.messages[0].content), true)
   assert.equal(withToolImg.messages[0].content[1].type, 'image_url')
   assert.equal(withToolImg.messages[0].content[1].image_url.url, 'data:image/png;base64,QUJD')
+
+  // Mid-history system updates stay in-history and text-only models omit images safely
+  const textOnly = await projectChatRequest({
+    model: 'glm-53',
+    modelCap: 128_000,
+    supportsImage: false,
+    system: 'base system',
+    resolveImage: async () => ({ data: 'QUJD', mimeType: 'image/png' }),
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image', attachment: { width: 16, height: 16 } }] },
+      { role: 'system', content: [{ type: 'text', text: 'mid-turn update' }] },
+    ],
+  })
+  assert.equal(textOnly.messages[0].role, 'system')
+  assert.equal(textOnly.messages[0].content, 'base system')
+  assert.equal(textOnly.messages[1].role, 'user')
+  assert.match(textOnly.messages[1].content, /image omitted/i)
+  assert.equal(textOnly.messages[2].role, 'system')
+  assert.equal(textOnly.messages[2].content, 'mid-turn update')
 })
 
 test('parses text, cached usage, and stop', () => {

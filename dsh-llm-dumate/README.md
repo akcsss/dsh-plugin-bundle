@@ -23,8 +23,8 @@
 
 - **12 个独立直连模型**：`qwen3.5-35b-a3b`、`qwen3.5-27b`、`deepseek-v4-pro`、`qwen38-flash`、`glm-53`、`glm-53-flash`、`doubao-seed-2-0-pro`、`qwen3.8-max`、`deepseek-v41-flash`、`kimi-k3`、`qwen4-max`、`kimi-k31`。
 - **3 个官方自动文本档**：`dm-auto-model/text.L0`（实跑 DeepSeek-V4.1 Flash，独立限流桶且支持工具回图）、`dm-auto-model/text.L2`（实跑 Qwen4-Max）、`dm-auto-model/text.L1`（实跑 Kimi-K3.1 Pro）。
-- **思考强度按后端族精确匹配**：`glm-53` / `glm-53-flash`（常开 `low / medium / high`）、`kimi-k31` / `dm-auto-model/text.L1`（可关闭 `off / low / medium / high`）、`deepseek-v4-pro` / `deepseek-v41-flash` / `dm-auto-model/text.L0`（`off / high / max`）、`qwen38-flash` / `qwen4-max` / `dm-auto-model/text.L2`（开关 `off / on`）。
-- **图文多模态**：支持用户消息图片与工具结果图片（仅向网关声明支持 `tool_result: ["text", "image"]` 的路由发送，如 `dm-auto-model/text.L0`）；并为实测支持视觉的 `qwen3.5-35b-a3b`、`qwen3.5-27b` 与 `doubao-seed-2-0-pro` 补全视觉标记。
+- **思考强度按后端族精确匹配（全部 15 款实测支持思考控制）**：`glm-53` / `glm-53-flash`（常开 `low / medium / high`）、`kimi-k31` / `dm-auto-model/text.L1`（可关闭 `off / low / medium / high`）、`deepseek-v4-pro` / `deepseek-v41-flash` / `dm-auto-model/text.L0`（`off / high / max`）、`qwen38-flash` / `qwen3.8-max` / `qwen4-max` / `dm-auto-model/text.L2` / `qwen3.5-35b-a3b` / `qwen3.5-27b` / `doubao-seed-2-0-pro` / `kimi-k3`（开关 `off / on`）；关闭思考时显式下发 `reasoning_effort: "none"` + `thinking: { type: "disabled" }`。
+- **图文多模态与工具回图**：13 款视觉模型支持用户消息图片（`deepseek-v4-pro` / `glm-53` 纯文本，切换时自动图片降级避免 400）；9 款实测支持工具结果图片（`dm-auto-model/text.L0/L1/L2`、`qwen38-flash`、`qwen3.8-max`、`qwen4-max`、`kimi-k31`、`qwen3.5-27b`、`doubao-seed-2-0-pro`），其余自动安全降级（`qwen3.5-35b-a3b` 对工具图片会超时，已显式排除）。
 
 ## 配置
 
