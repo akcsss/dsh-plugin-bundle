@@ -741,9 +741,12 @@ export function normalizeDumateRequestBody(
           delete out.reasoning_effort
         }
       } else if (spec.wireStyle === 'levels') {
-        const mapped = raw === 'max' ? 'high' : raw
-        if (mapped === 'low' || mapped === 'medium' || mapped === 'high') {
-          out.reasoning_effort = mapped
+        const mapped = (raw === 'max' ? 'high' : raw) as DumateEffortId
+        const allowed = spec.efforts.includes(mapped)
+          ? mapped
+          : (spec.efforts.find(e => e !== 'off') ?? undefined)
+        if (allowed === 'low' || allowed === 'medium' || allowed === 'high') {
+          out.reasoning_effort = allowed
           out.thinking = { type: 'enabled' }
           out.enable_thinking = true
         } else {

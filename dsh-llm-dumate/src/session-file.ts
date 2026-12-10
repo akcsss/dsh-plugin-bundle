@@ -4,9 +4,10 @@
  * @module dsh-llm-dumate/session-file
  */
 
+import { randomBytes } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 /** Cookie names that are enough to exchange a DuMate gateway token. */
 export const LOGIN_COOKIE_NAMES = ['bce-sessionid', 'bce-user-info', 'BDUSS', 'BDUSS_BFESS'] as const
@@ -187,6 +188,22 @@ export function readSavedSession(path?: string): { cookie: string; accountName: 
   }
 }
 
+function atomicWriteMode0600(path: string, body: string): void {
+  const dir = dirname(path)
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try { chmodSync(dir, 0o700) } catch { /* advisory on Windows */ }
+  const tmp = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`)
+  try {
+    writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    try { chmodSync(tmp, 0o600) } catch { /* advisory on Windows */ }
+    renameSync(tmp, path)
+    try { chmodSync(path, 0o600) } catch { /* advisory on Windows */ }
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw error
+  }
+}
+
 /**
  * Store a verified browser login.
  * @param cookie - Cookie header, already reduced to the login allowlist.
@@ -194,15 +211,13 @@ export function readSavedSession(path?: string): { cookie: string; accountName: 
  * @param path - session file. Defaults to {@link sessionFilePath}.
  */
 export function writeSavedSession(cookie: string, accountName: string, path = sessionFilePath()): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const body = `${JSON.stringify({
     schema: 1,
     accountName,
     cookie,
     savedAt: new Date().toISOString(),
   }, null, 2)}\n`
-  writeFileSync(path, body, { encoding: 'utf8', mode: 0o600 })
-  chmodSync(path, 0o600)
+  atomicWriteMode0600(path, body)
 }
 
 /**
@@ -249,12 +264,10 @@ export function readCatalogCache(path = catalogCachePath()): { syncedAt: string;
  */
 export function writeCatalogCache(models: readonly unknown[], path = catalogCachePath()): void {
   if (!Array.isArray(models) || models.length === 0) return
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const body = `${JSON.stringify({
     schema: 1,
     syncedAt: new Date().toISOString(),
     models,
   }, null, 2)}\n`
-  writeFileSync(path, body, { encoding: 'utf8', mode: 0o600 })
-  try { chmodSync(path, 0o600) } catch { /* advisory on Windows */ }
+  atomicWriteMode0600(path, body)
 }

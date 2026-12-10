@@ -162,20 +162,33 @@ export class DumateRemote extends TypertRemoteService {
         const hadManual = this.options.runtime.status().hasManualCookie;
         const next = await this.options.runtime.importCookie(cookie);
         if (hadManual) {
-            await this.persistSettings({ manualCookie: '' }).catch(() => undefined);
+            try {
+                await this.persistSettings({ manualCookie: '' });
+            }
+            catch (error) {
+                const msg = error instanceof Error ? error.message : String(error);
+                return { ...next, error: `新会话已保存，但未能自动清除配置文件中的旧手动 Cookie（${msg}），请手动清理` };
+            }
         }
         return next;
     }
     async logout() {
         const hadManual = this.options.runtime.status().hasManualCookie;
+        let persistWarning;
         if (hadManual) {
-            await this.persistSettings({ manualCookie: '' }).catch(() => undefined);
+            try {
+                await this.persistSettings({ manualCookie: '' });
+            }
+            catch (error) {
+                persistWarning = error instanceof Error ? error.message : String(error);
+            }
         }
         const next = this.options.runtime.logout();
-        if (next.signedIn) {
-            return await this.options.runtime.warmup();
+        const resolved = next.signedIn ? await this.options.runtime.warmup() : next;
+        if (persistWarning !== undefined) {
+            return { ...resolved, error: `本地会话已清除，但配置文件中的手动 Cookie 未能自动清空（${persistWarning}）` };
         }
-        return next;
+        return resolved;
     }
     async checkin() {
         return await this.options.runtime.checkin();

@@ -1409,14 +1409,19 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [client, syncDrafts])
 
-      // Poll background Chrome login progress while pending.
+      // Poll background Chrome login progress while pending (single-flight + failure cap).
       const loginPending = !!(loginState && loginState.state === 'pending')
       React.useEffect(() => {
         if (!loginPending) return undefined
         let alive = true
+        let inFlight = false
+        let consecutiveErrors = 0
         const timer = setInterval(() => {
+          if (inFlight) return
+          inFlight = true
           void client.loginStatus().then((ls) => {
             if (!alive || !ls) return
+            consecutiveErrors = 0
             setLoginState(ls)
             if (ls.state === 'ok') {
               setNotice(ls.message || t('Signed in successfully.', '登录成功'))
@@ -1428,7 +1433,17 @@ window.__ModuleLoader__.load({
             } else if (ls.state === 'cancelled') {
               setNotice(ls.message || t('Sign-in cancelled.', '已取消百度账号登录'))
             }
-          }).catch(() => {})
+          }).catch((e) => {
+            if (!alive) return
+            consecutiveErrors += 1
+            if (consecutiveErrors >= 3) {
+              const detail = e instanceof Error ? e.message : String(e)
+              setLoginState({ state: 'error', message: detail })
+              setError(t(`Unable to query login status (${detail}).`, `无法查询登录状态（${detail}），请重试`))
+            }
+          }).finally(() => {
+            inFlight = false
+          })
         }, 1_500)
         return () => { alive = false; clearInterval(timer) }
       }, [loginPending, client, load])

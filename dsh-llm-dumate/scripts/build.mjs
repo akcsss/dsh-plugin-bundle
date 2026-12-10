@@ -38,7 +38,7 @@ function inferCheckout() {
 }
 
 const repo = inferCheckout()
-if (repo !== undefined) {
+if (repo !== undefined && !checkOnly) {
   const links = {
     '@deepseek-ai/dsh-llm': 'packages/llm/llm',
     '@deepseek-ai/dsh-typert-protocol': 'packages/typert/protocol',
@@ -52,9 +52,11 @@ if (repo !== undefined) {
     const link = join(root, 'node_modules', name)
     mkdirSync(dirname(link), { recursive: true })
     const wanted = relative(dirname(link), absolute)
-    if (existsSync(link) || isLink(link)) {
-      if (isLink(link) && readlinkSync(link) === wanted) continue
-      rmSync(link, { recursive: true, force: true })
+    if (isLink(link)) {
+      if (readlinkSync(link) === wanted) continue
+      rmSync(link, { force: true })
+    } else if (existsSync(link)) {
+      continue
     }
     symlinkSync(wanted, link, 'dir')
   }

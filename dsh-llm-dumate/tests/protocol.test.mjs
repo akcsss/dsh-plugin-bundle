@@ -309,3 +309,61 @@ test('a missing browser override is reported without reading a binary', () => {
     else process.env.DUMATE_BROWSER_PATH = previous
   }
 })
+
+test('SSE rejects truncated EOF, accumulates split tool names, handles missing index, split CRLF, and interleaved reasoning', () => {
+  // 1. Truncated EOF without [DONE] or finish_reason must error and withhold incomplete tool call
+  const trunc = new OpenAiSseParser()
+  const truncChunks = [
+    ...trunc.push('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_part","function":{"name":"run","arguments":"{\\"x\\":"}}]}}]}\n\n'),
+    ...trunc.end(),
+  ]
+  assert.equal(truncChunks.some(c => c.type === 'block-end' && c.block.type === 'tool-call'), false)
+  assert.equal(truncChunks.at(-1)?.type, 'finish')
+  assert.equal(truncChunks.at(-1)?.reason, 'error')
+
+  // 2. Split tool name + missing index correlated by id
+  const splitTool = new OpenAiSseParser()
+  const splitChunks = [
+    ...splitTool.push('data: {"choices":[{"delta":{"tool_calls":[{"id":"c_name","function":{"name":"get_"}}]}}]}\n\n'),
+    ...splitTool.push('data: {"choices":[{"delta":{"tool_calls":[{"id":"c_name","function":{"name":"price","arguments":"{\\"k\\":1}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n'),
+    ...splitTool.end(),
+  ]
+  const ends = splitChunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.equal(ends.length, 1)
+  assert.equal(ends[0].block.name, 'get_price')
+  assert.equal(ends[0].block.arguments, '{"k":1}')
+
+  // 3. Cross-chunk CRLF split in multi-line data event + interleaved reasoning -> text -> reasoning
+  const inter = new OpenAiSseParser()
+  const interChunks = [
+    ...inter.push('data: {"choices":[{"delta":{"reasoning_content":"A"}}]}\r'),
+    ...inter.push('\n\r\ndata: {"choices":[{"delta":{"content":"mid"}}]}\n\ndata: {"choices":[{"delta":{"reasoning_content":"B"}}],"finish_reason":"stop"}\n\ndata: [DONE]\n\n'),
+    ...inter.end(),
+  ]
+  const blockEnds = interChunks.filter(c => c.type === 'block-end').map(c => `${c.block.type}:${c.block.text}`)
+  assert.deepEqual(blockEnds, ['reasoning:A', 'text:mid', 'reasoning:B'])
+})
+
+test('DSH runtime credentialOptions forwards custom sessionPath and projectChatRequest sanitizes maxTokens and empty toolCallId', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dumate-sess-iso-'))
+  const customSession = join(dir, 'custom-session.json')
+  try {
+    const rt = new DumateRuntime(Config({ userDataDir: join(dir, 'missing') }), async () => undefined, {
+      sessionPath: customSession,
+    })
+    assert.equal(rt.credentialOptions().sessionPath, customSession)
+
+    const body = await projectChatRequest({
+      model: 'qwen3.5-35b-a3b',
+      modelCap: 32_000,
+      maxTokens: 1234.9,
+      messages: [
+        { role: 'tool', toolCallId: '', source: { callId: 'call_real' }, content: [{ type: 'text', text: 'ok' }] },
+      ],
+    })
+    assert.equal(body.max_tokens, 1234)
+    assert.equal(body.messages[0].tool_call_id, 'call_real')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

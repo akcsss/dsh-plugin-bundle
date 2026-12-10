@@ -324,7 +324,6 @@ export class DumateRuntime {
   private lastCatalogSignature = ''
   private loginState: DumateLoginState = { state: 'idle', message: '' }
   private loginTask: Promise<void> | undefined
-  private sawContent = false
 
   constructor(
     private readonly config: Config,
@@ -363,12 +362,13 @@ export class DumateRuntime {
   }
 
   /** Effective credential inputs combining live overrides and plugin config. */
-  credentialOptions(): CredentialOptions {
+  credentialOptions(): CredentialOptions & { sessionPath?: string } {
     const base = credentialOptionsFrom(this.config)
     return {
       userDataDir: this.overrides.userDataDir !== undefined ? this.overrides.userDataDir.trim() : base.userDataDir,
       manualCookie: this.overrides.manualCookie !== undefined ? this.overrides.manualCookie.trim() : base.manualCookie,
       gatewayUrl: this.overrides.gatewayUrl !== undefined ? this.overrides.gatewayUrl.trim() : base.gatewayUrl,
+      ...(this.options.sessionPath !== undefined ? { sessionPath: this.options.sessionPath } : {}),
     }
   }
 
@@ -968,7 +968,6 @@ export class DumateRuntime {
    * @returns DSH stream chunks.
    */
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    this.sawContent = false
     const model = this.find(options.model)
     const creds = this.credentialOptions()
     const body = await projectChatRequest({
@@ -991,7 +990,7 @@ export class DumateRuntime {
   }
 
   private async post(
-    creds: ReturnType<typeof credentialOptionsFrom>,
+    creds: CredentialOptions & { sessionPath?: string },
     body: Record<string, unknown>,
     signal: AbortSignal | undefined,
     allowRefresh: boolean,
@@ -1047,12 +1046,13 @@ export class DumateRuntime {
   }
 
   private async *readResponse(response: Response, signal: AbortSignal | undefined): AsyncIterable<StreamChunk> {
+    const state = { sawContent: false, finished: false }
     const type = response.headers.get('content-type') ?? ''
     if (!type.includes('text/event-stream')) {
       const text = await response.text()
       const trimmed = text.trim()
       const piece = trimmed.startsWith('{') || trimmed.startsWith('[') ? `data: ${trimmed}\n\n` : text
-      yield* this.yieldParsed(new OpenAiSseParser(), piece, true, signal)
+      yield* this.yieldParsed(new OpenAiSseParser(), piece, true, signal, state)
       return
     }
     const reader = response.body?.getReader()
@@ -1064,7 +1064,11 @@ export class DumateRuntime {
         if (signal?.aborted) throw new LlmError('百度搭子请求已取消', 'ABORTED')
         const step = await reader.read()
         const piece = decoder.decode(step.value ?? new Uint8Array(), { stream: !step.done })
-        yield* this.yieldParsed(parser, piece, step.done, signal)
+        yield* this.yieldParsed(parser, piece, step.done, signal, state)
+        if (state.finished) {
+          if (!step.done) await reader.cancel().catch(() => undefined)
+          break
+        }
         if (step.done) break
       }
     } finally {
@@ -1077,16 +1081,18 @@ export class DumateRuntime {
     piece: string,
     done: boolean,
     signal: AbortSignal | undefined,
+    state: { sawContent: boolean; finished: boolean },
   ): AsyncIterable<StreamChunk> {
     const raw = parser.push(piece)
     if (done) raw.push(...parser.end())
-    if (raw.some(item => item.type === 'block-start')) this.sawContent = true
+    if (raw.some(item => item.type === 'block-start')) state.sawContent = true
     for (const item of raw) {
       if (signal?.aborted) throw new LlmError('百度搭子请求已取消', 'ABORTED')
-      if (item.type === 'finish' && item.reason === 'stop' && !this.sawContent) {
+      if (item.type === 'finish') state.finished = true
+      if (item.type === 'finish' && item.reason === 'stop' && !state.sawContent) {
         throw new LlmError('百度搭子返回了空回复', EMPTY_RESPONSE_CODE)
       }
-      if (item.type === 'finish' && item.reason === 'error' && !this.sawContent) {
+      if (item.type === 'finish' && item.reason === 'error' && !state.sawContent) {
         throw LlmError.fromFailure({ message: item.message ?? '百度搭子请求失败', code: failureCode(0, item.message ?? '') })
       }
       yield toChunk(item)

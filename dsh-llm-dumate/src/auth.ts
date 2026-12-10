@@ -309,8 +309,13 @@ async function consoleRequest(path: string, method: 'GET' | 'POST', cookies: rea
   let lastError: Error | undefined
   for (const base of CONSOLE_HOSTS) {
     const hostname = new URL(base).hostname
+    const cookieHeader = buildCookieHeader(cookies, hostname)
+    if (cookieHeader.length === 0) {
+      lastError = new Error(`百度搭子控制台 ${hostname} 缺少匹配域名的 Cookie`)
+      continue
+    }
     const headers: Record<string, string> = {
-      cookie: buildCookieHeader(cookies, hostname) || buildCookieHeader(cookies),
+      cookie: cookieHeader,
       'user-agent': DUMATE_UA,
       accept: 'application/json',
       referer: `${base}/`,
@@ -319,7 +324,7 @@ async function consoleRequest(path: string, method: 'GET' | 'POST', cookies: rea
       headers['content-type'] = 'application/json'
       headers['x-requested-with'] = 'XMLHttpRequest'
       headers.origin = base
-      const csrf = extractCsrfToken(cookies, hostname) || extractCsrfToken(cookies)
+      const csrf = extractCsrfToken(cookies, hostname)
       if (csrf.length > 0) headers.csrftoken = csrf
     }
     try {
@@ -403,7 +408,7 @@ function pickNickname(payload: unknown): string {
  * @param options - the same credential source used for chat.
  * @returns a nickname safe to show. Falls back to a generic label.
  */
-export async function fetchAccountLabel(options: { userDataDir?: string; manualCookie?: string } = {}): Promise<string> {
+export async function fetchAccountLabel(options: { userDataDir?: string; manualCookie?: string; sessionPath?: string } = {}): Promise<string> {
   const creds = loadDumateCredentials(options)
   if (!creds.ok) return '百度账号'
   try {
@@ -421,6 +426,7 @@ export async function fetchAccountLabel(options: { userDataDir?: string; manualC
 export async function fetchGatewayToken(options: {
   userDataDir?: string
   manualCookie?: string
+  sessionPath?: string
   force?: boolean
 } = {}): Promise<GatewayToken> {
   const creds = loadDumateCredentials(options)
@@ -440,7 +446,10 @@ export async function fetchGatewayToken(options: {
     const picked = pickToken(payload)
     if (picked.token.length === 0) throw new Error('百度搭子未返回网关 token')
     const parsedExp = picked.expiredAt === undefined ? Number.NaN : Date.parse(picked.expiredAt)
-    const expiresAt = Number.isFinite(parsedExp) && parsedExp > Date.now()
+    if (Number.isFinite(parsedExp) && parsedExp <= Date.now()) {
+      throw statusError('百度搭子返回的网关 token 已过期，请重新登录', 401)
+    }
+    const expiresAt = Number.isFinite(parsedExp)
       ? parsedExp
       : Date.now() + TOKEN_TTL_FALLBACK_MS
     tokenCache.set(key, { token: picked.token, expiresAt })
@@ -561,7 +570,7 @@ export function inspectDesktopPresence(overrideDir?: string): { dir: string; has
  * @param options - credential source.
  * @returns parsed bonus status, or undefined when unavailable.
  */
-export async function fetchDailyBonusInfo(options: { userDataDir?: string; manualCookie?: string } = {}): Promise<DailyBonusInfo | undefined> {
+export async function fetchDailyBonusInfo(options: { userDataDir?: string; manualCookie?: string; sessionPath?: string } = {}): Promise<DailyBonusInfo | undefined> {
   const creds = loadDumateCredentials(options)
   if (!creds.ok) return undefined
   try {
@@ -577,7 +586,7 @@ export async function fetchDailyBonusInfo(options: { userDataDir?: string; manua
  * @param options - credential source.
  * @returns parsed points summary, or undefined when unavailable.
  */
-export async function fetchPointsOverview(options: { userDataDir?: string; manualCookie?: string } = {}): Promise<DumatePointsInfo | undefined> {
+export async function fetchPointsOverview(options: { userDataDir?: string; manualCookie?: string; sessionPath?: string } = {}): Promise<DumatePointsInfo | undefined> {
   const creds = loadDumateCredentials(options)
   if (!creds.ok) return undefined
   try {
@@ -640,7 +649,7 @@ export async function fetchPointsOverview(options: { userDataDir?: string; manua
  * @param options - the same credential source used for chat.
  * @returns a short status line with no cookie contents.
  */
-export async function claimDailyBonus(options: { userDataDir?: string; manualCookie?: string } = {}): Promise<CheckinResult> {
+export async function claimDailyBonus(options: { userDataDir?: string; manualCookie?: string; sessionPath?: string } = {}): Promise<CheckinResult> {
   const creds = loadDumateCredentials(options)
   if (!creds.ok) return { ok: false, message: creds.error }
   try {
@@ -702,12 +711,14 @@ export function resolveModelsUrl(configured: string): string {
 export async function fetchGatewayModels(options: {
   userDataDir?: string
   manualCookie?: string
+  sessionPath?: string
   gatewayUrl?: string
 } = {}): Promise<unknown[] | undefined> {
   try {
     const gateway = await fetchGatewayToken({
       ...(options.userDataDir !== undefined ? { userDataDir: options.userDataDir } : {}),
       ...(options.manualCookie !== undefined ? { manualCookie: options.manualCookie } : {}),
+      ...(options.sessionPath !== undefined ? { sessionPath: options.sessionPath } : {}),
     })
     const url = resolveModelsUrl(options.gatewayUrl ?? '')
     const response = await fetch(url, {

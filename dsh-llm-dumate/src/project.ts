@@ -158,7 +158,8 @@ export async function projectChatRequest(input: ProjectInput): Promise<Record<st
     }
     if (message.role === 'tool') {
       const fallback = (message as { source?: { callId?: unknown } }).source?.callId
-      const callId = message.toolCallId ?? (typeof fallback === 'string' ? fallback : '')
+      const rawCallId = typeof message.toolCallId === 'string' ? message.toolCallId.trim() : ''
+      const callId = rawCallId.length > 0 ? rawCallId : (typeof fallback === 'string' ? fallback.trim() : '')
       if (callId.length === 0) continue
       const content = await toolContent(blocks, message.isError === true, input.supportsToolImage === true, input.resolveImage)
       messages.push({
@@ -198,7 +199,9 @@ export async function projectChatRequest(input: ProjectInput): Promise<Record<st
     || (input.reasoningEffort !== undefined && input.reasoningEffort !== 'off' && input.reasoningEffort !== 'none')
   )
   const fallback = reasoningOn ? 65_536 : 32_768
-  const requested = input.maxTokens ?? fallback
+  const requested = typeof input.maxTokens === 'number' && Number.isFinite(input.maxTokens) && input.maxTokens > 0
+    ? Math.floor(input.maxTokens)
+    : fallback
   const body: Record<string, unknown> = {
     model: input.model,
     messages,

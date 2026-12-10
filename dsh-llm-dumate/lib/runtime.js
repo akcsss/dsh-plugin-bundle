@@ -165,7 +165,6 @@ export class DumateRuntime {
     lastCatalogSignature = '';
     loginState = { state: 'idle', message: '' };
     loginTask;
-    sawContent = false;
     constructor(config, readImage, options = {}) {
         this.config = config;
         this.readImage = readImage;
@@ -203,6 +202,7 @@ export class DumateRuntime {
             userDataDir: this.overrides.userDataDir !== undefined ? this.overrides.userDataDir.trim() : base.userDataDir,
             manualCookie: this.overrides.manualCookie !== undefined ? this.overrides.manualCookie.trim() : base.manualCookie,
             gatewayUrl: this.overrides.gatewayUrl !== undefined ? this.overrides.gatewayUrl.trim() : base.gatewayUrl,
+            ...(this.options.sessionPath !== undefined ? { sessionPath: this.options.sessionPath } : {}),
         };
     }
     savedSessionPath() {
@@ -792,7 +792,6 @@ export class DumateRuntime {
      * @returns DSH stream chunks.
      */
     async *stream(options) {
-        this.sawContent = false;
         const model = this.find(options.model);
         const creds = this.credentialOptions();
         const body = await projectChatRequest({
@@ -867,12 +866,13 @@ export class DumateRuntime {
         return response;
     }
     async *readResponse(response, signal) {
+        const state = { sawContent: false, finished: false };
         const type = response.headers.get('content-type') ?? '';
         if (!type.includes('text/event-stream')) {
             const text = await response.text();
             const trimmed = text.trim();
             const piece = trimmed.startsWith('{') || trimmed.startsWith('[') ? `data: ${trimmed}\n\n` : text;
-            yield* this.yieldParsed(new OpenAiSseParser(), piece, true, signal);
+            yield* this.yieldParsed(new OpenAiSseParser(), piece, true, signal, state);
             return;
         }
         const reader = response.body?.getReader();
@@ -886,7 +886,12 @@ export class DumateRuntime {
                     throw new LlmError('百度搭子请求已取消', 'ABORTED');
                 const step = await reader.read();
                 const piece = decoder.decode(step.value ?? new Uint8Array(), { stream: !step.done });
-                yield* this.yieldParsed(parser, piece, step.done, signal);
+                yield* this.yieldParsed(parser, piece, step.done, signal, state);
+                if (state.finished) {
+                    if (!step.done)
+                        await reader.cancel().catch(() => undefined);
+                    break;
+                }
                 if (step.done)
                     break;
             }
@@ -895,19 +900,21 @@ export class DumateRuntime {
             reader.releaseLock();
         }
     }
-    async *yieldParsed(parser, piece, done, signal) {
+    async *yieldParsed(parser, piece, done, signal, state) {
         const raw = parser.push(piece);
         if (done)
             raw.push(...parser.end());
         if (raw.some(item => item.type === 'block-start'))
-            this.sawContent = true;
+            state.sawContent = true;
         for (const item of raw) {
             if (signal?.aborted)
                 throw new LlmError('百度搭子请求已取消', 'ABORTED');
-            if (item.type === 'finish' && item.reason === 'stop' && !this.sawContent) {
+            if (item.type === 'finish')
+                state.finished = true;
+            if (item.type === 'finish' && item.reason === 'stop' && !state.sawContent) {
                 throw new LlmError('百度搭子返回了空回复', EMPTY_RESPONSE_CODE);
             }
-            if (item.type === 'finish' && item.reason === 'error' && !this.sawContent) {
+            if (item.type === 'finish' && item.reason === 'error' && !state.sawContent) {
                 throw LlmError.fromFailure({ message: item.message ?? '百度搭子请求失败', code: failureCode(0, item.message ?? '') });
             }
             yield toChunk(item);

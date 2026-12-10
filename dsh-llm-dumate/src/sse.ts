@@ -1,7 +1,16 @@
 /**
  * Incremental OpenAI chat-completions SSE parser.
- * Deltas are emitted as they arrive. Usage and finish wait until `[DONE]`
- * or the stream end, so usage stays ahead of the terminal chunk.
+ *
+ * Guarantees:
+ * - Preserves trailing CR across chunk boundaries so split `\r\n` never creates
+ *   false blank lines inside multi-line `data:` events.
+ * - Closes contiguous text/reasoning blocks eagerly on transitions so interleaved
+ *   `reasoning -> text -> reasoning` segments never duplicate prior content.
+ * - Accumulates split tool names (`get_` + `price` -> `get_price`) and correlates
+ *   missing `tool_calls[].index` safely by `id` or unambiguous open tool.
+ * - Distinguishes protocol termination (`[DONE]` or explicit `finish_reason`)
+ *   from unexpected transport EOF, reporting truncation as `finish: error`
+ *   without committing partial tool calls.
  * @module dsh-llm-dumate/sse
  */
 
@@ -34,15 +43,18 @@ interface OpenText {
   kind: 'text' | 'reasoning'
   index: number
   text: string
+  closed: boolean
 }
 
 interface OpenTool {
   kind: 'tool'
   index: number
+  openaiIndex: number
   id: string
   name: string
   args: string
   synthetic: boolean
+  closed: boolean
 }
 
 type OpenBlock = OpenText | OpenTool
@@ -87,12 +99,15 @@ function mapFinish(value: unknown): RawFinish | undefined {
 /** Parse a DuMate/OpenAI SSE body into ordered raw chunks. */
 export class OpenAiSseParser {
   private buffer = ''
+  private trailingCr = false
   private nextIndex = 0
   private readonly opens: OpenBlock[] = []
+  private activeText: OpenText | undefined
   private readonly tools = new Map<number, OpenTool>()
   private usage: RawUsage | undefined
   private pendingFinish: RawFinish | undefined
   private errorMessage: string | undefined
+  private sawDone = false
   private closed = false
 
   /**
@@ -101,8 +116,16 @@ export class OpenAiSseParser {
    * @returns chunks that are ready to forward.
    */
   push(text: string): RawChunk[] {
-    if (this.closed) return []
-    this.buffer += text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    if (this.closed || text.length === 0) return []
+    let piece = text
+    if (this.trailingCr) {
+      this.trailingCr = false
+      if (piece.startsWith('\n')) piece = piece.slice(1)
+    }
+    if (piece.endsWith('\r')) {
+      this.trailingCr = true
+    }
+    this.buffer += piece.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
     const parts = this.buffer.split('\n\n')
     this.buffer = parts.pop() ?? ''
     const out: RawChunk[] = []
@@ -111,16 +134,24 @@ export class OpenAiSseParser {
   }
 
   /**
-   * Flush a truncated tail and close the completion.
+   * Flush any trailing frame and close the completion.
+   * Unexpected EOF without `[DONE]` or `finish_reason` reports a truncation error
+   * instead of a normal completion and withholds incomplete tool calls.
    * @returns the terminal chunks, if the stream did not already end.
    */
   end(): RawChunk[] {
     if (this.closed) return []
     const tail = this.buffer.trim()
     this.buffer = ''
+    this.trailingCr = false
     const out = tail.length > 0 ? this.consumeEvent(tail) : []
     if (this.closed) return out
-    out.push(...this.close())
+    const truncated = !this.sawDone && this.pendingFinish === undefined
+    if (truncated) {
+      this.pendingFinish = 'error'
+      this.errorMessage = this.errorMessage ?? '百度搭子响应流意外中断（未收到结束标记）'
+    }
+    out.push(...this.close(truncated))
     return out
   }
 
@@ -131,7 +162,10 @@ export class OpenAiSseParser {
       .map(line => line.slice(5).trim())
       .join('\n')
     if (data.length === 0) return []
-    if (data === '[DONE]') return this.close()
+    if (data === '[DONE]') {
+      this.sawDone = true
+      return this.close(false)
+    }
     let json: Record<string, unknown>
     try {
       const parsed = JSON.parse(data) as unknown
@@ -147,7 +181,7 @@ export class OpenAiSseParser {
         : '百度搭子返回了错误'
       this.errorMessage = message
       this.pendingFinish = 'error'
-      return this.close()
+      return this.close(true)
     }
     const usage = parseUsage(json.usage)
     if (usage !== undefined) this.usage = usage
@@ -187,67 +221,120 @@ export class OpenAiSseParser {
     return out
   }
 
+  private closeActiveText(): RawChunk[] {
+    const active = this.activeText
+    if (active === undefined || active.closed) return []
+    active.closed = true
+    this.activeText = undefined
+    return [{
+      type: 'block-end',
+      index: active.index,
+      block: active.kind === 'text'
+        ? { type: 'text', text: active.text }
+        : { type: 'reasoning', text: active.text },
+    }]
+  }
+
   private appendText(kind: 'text' | 'reasoning', text: string): RawChunk[] {
-    let open = this.opens.find((block): block is OpenText => block.kind === kind)
+    const out: RawChunk[] = []
+    let open = this.activeText
+    if (open !== undefined && open.kind !== kind) {
+      out.push(...this.closeActiveText())
+      open = undefined
+    }
     const created = open === undefined
     if (open === undefined) {
-      open = { kind, index: this.nextIndex, text: '' }
+      open = { kind, index: this.nextIndex, text: '', closed: false }
       this.nextIndex += 1
       this.opens.push(open)
+      this.activeText = open
     }
     open.text += text
     const delta = kind === 'text'
       ? { type: 'text-delta' as const, index: open.index, text }
       : { type: 'reasoning-delta' as const, index: open.index, text }
-    if (!created) return [delta]
-    return [{ type: 'block-start', index: open.index, blockType: kind }, delta]
+    if (created) out.push({ type: 'block-start', index: open.index, blockType: kind })
+    out.push(delta)
+    return out
+  }
+
+  private resolveToolIndex(call: Record<string, unknown>, providedId: string | undefined): number {
+    if (typeof call.index === 'number' && Number.isInteger(call.index) && call.index >= 0) {
+      return call.index
+    }
+    if (providedId !== undefined) {
+      for (const tool of this.tools.values()) {
+        if (tool.id === providedId) return tool.openaiIndex
+      }
+    }
+    if (providedId === undefined && this.tools.size === 1) {
+      const only = this.tools.values().next().value as OpenTool | undefined
+      if (only !== undefined) return only.openaiIndex
+    }
+    let nextKey = 0
+    for (const key of this.tools.keys()) {
+      if (key >= nextKey) nextKey = key + 1
+    }
+    return nextKey
   }
 
   private appendTool(call: Record<string, unknown>): RawChunk[] {
-    const openaiIndex = typeof call.index === 'number' && call.index >= 0 ? call.index : this.tools.size
+    const out: RawChunk[] = [...this.closeActiveText()]
+    const provided = typeof call.id === 'string' && call.id.length > 0 ? call.id : undefined
+    const openaiIndex = this.resolveToolIndex(call, provided)
     const fn = call.function !== null && typeof call.function === 'object'
       ? call.function as Record<string, unknown>
       : {}
     const namePart = typeof fn.name === 'string' ? fn.name : ''
-    const argPart = typeof fn.arguments === 'string' ? fn.arguments : ''
+    const argPart = typeof fn.arguments === 'string'
+      ? fn.arguments
+      : (fn.arguments !== null && typeof fn.arguments === 'object' ? JSON.stringify(fn.arguments) : '')
     let open = this.tools.get(openaiIndex)
     const created = open === undefined
     if (open === undefined) {
-      const provided = typeof call.id === 'string' && call.id.length > 0 ? call.id : undefined
       open = {
         kind: 'tool',
         index: this.nextIndex,
+        openaiIndex,
         id: provided ?? `call_${openaiIndex}`,
         name: '',
         args: '',
         synthetic: provided === undefined,
+        closed: false,
       }
       this.nextIndex += 1
       this.tools.set(openaiIndex, open)
       this.opens.push(open)
-    } else if (open.synthetic && typeof call.id === 'string' && call.id.length > 0) {
-      open.id = call.id
+    } else if (open.synthetic && provided !== undefined) {
+      open.id = provided
       open.synthetic = false
     }
-    if (namePart.length > 0) open.name = open.name.length > 0 ? open.name : namePart
+    if (namePart.length > 0) open.name += namePart
     if (argPart.length > 0) open.args += argPart
     const delta: RawChunk = {
       type: 'tool-call-delta',
       index: open.index,
       id: open.id,
       argumentsDelta: argPart,
-      ...(namePart.length > 0 ? { name: namePart } : {}),
+      ...(namePart.length > 0 ? { name: open.name } : {}),
     }
-    if (!created) return argPart.length > 0 || namePart.length > 0 ? [delta] : []
-    return [{ type: 'block-start', index: open.index, blockType: 'tool-call' }, delta]
+    if (created) {
+      out.push({ type: 'block-start', index: open.index, blockType: 'tool-call' }, delta)
+      return out
+    }
+    if (argPart.length > 0 || namePart.length > 0) out.push(delta)
+    return out
   }
 
-  private close(): RawChunk[] {
+  private close(omitIncompleteTools: boolean): RawChunk[] {
     if (this.closed) return []
     this.closed = true
     const out: RawChunk[] = []
     for (const block of this.opens) {
+      if (block.closed) continue
+      block.closed = true
       if (block.kind === 'tool') {
+        if (omitIncompleteTools) continue
         out.push({
           type: 'block-end',
           index: block.index,
@@ -268,6 +355,7 @@ export class OpenAiSseParser {
         })
       }
     }
+    this.activeText = undefined
     if (this.usage !== undefined) out.push({ type: 'usage', usage: this.usage })
     const reason = this.pendingFinish ?? (this.tools.size > 0 ? 'tool-calls' : 'stop')
     const finish: RawChunk = reason === 'error' && this.errorMessage !== undefined
