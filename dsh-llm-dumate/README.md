@@ -19,12 +19,12 @@
 
 登录后会自动调用搭子网关实时目录接口（`GET /gateway/apis/v1/models`）同步最新模型、上下文/输出上限、图文/工具图片模态与官方 `thinking` 思考档位，并缓存至 `~/.dsh/storages/dsh-llm-dumate/catalog-cache.json`；离线或尚未同步时降级读取桌面端 `opencode.json` 或内置低费率优先名单。
 
-目录会自动过滤内部任务槽、已下线兜底马甲（如 `glm-5`、`deepseek-v4-flash-0731`、`qwen2.5-vl-32b-instruct`、`ernie-4.5-turbo-vl-32k`、`qwen3.5-397b-a17b`）以及重复路由（`model-text` / `model-mm` / `dm-auto-model/mm.L*`），默认精简呈现 **15 个有效模型**：
+目录会自动过滤内部任务槽、已下线兜底马甲（如 `glm-5`、`deepseek-v4-flash-0731`、`qwen2.5-vl-32b-instruct`、`ernie-4.5-turbo-vl-32k`、`qwen3.5-397b-a17b`）以及表面自动路由马甲（`model-text` / `model-mm` / `dm-auto-model/*`），只向用户呈现 **12 个清晰真实的模型 ID**：
 
-- **12 个独立直连模型**：`qwen3.5-35b-a3b`、`qwen3.5-27b`、`deepseek-v4-pro`、`qwen38-flash`、`glm-53`、`glm-53-flash`、`doubao-seed-2-0-pro`、`qwen3.8-max`、`deepseek-v41-flash`、`kimi-k3`、`qwen4-max`、`kimi-k31`。
-- **3 个官方自动文本档**：`dm-auto-model/text.L0`（实跑 DeepSeek-V4.1 Flash，独立限流桶且支持工具回图）、`dm-auto-model/text.L2`（实跑 Qwen4-Max）、`dm-auto-model/text.L1`（实跑 Kimi-K3.1 Pro）。
-- **思考强度按后端族精确匹配（全部 15 款实测支持思考控制）**：`glm-53` / `glm-53-flash`（常开 `low / medium / high`）、`kimi-k31` / `dm-auto-model/text.L1`（可关闭 `off / low / medium / high`）、`deepseek-v4-pro` / `deepseek-v41-flash` / `dm-auto-model/text.L0`（`off / high / max`）、`qwen38-flash` / `qwen3.8-max` / `qwen4-max` / `dm-auto-model/text.L2` / `qwen3.5-35b-a3b` / `qwen3.5-27b` / `doubao-seed-2-0-pro` / `kimi-k3`（开关 `off / on`）；关闭思考时显式下发 `reasoning_effort: "none"` + `thinking: { type: "disabled" }`。
-- **图文多模态与工具回图**：13 款视觉模型支持用户消息图片（`deepseek-v4-pro` / `glm-53` 纯文本，切换时自动图片降级避免 400）；9 款实测支持工具结果图片（`dm-auto-model/text.L0/L1/L2`、`qwen38-flash`、`qwen3.8-max`、`qwen4-max`、`kimi-k31`、`qwen3.5-27b`、`doubao-seed-2-0-pro`），其余自动安全降级（`qwen3.5-35b-a3b` 对工具图片会超时，已显式排除）。
+- **12 个真实模型**：`qwen3.5-35b-a3b`、`qwen3.5-27b`、`deepseek-v4-pro`、`qwen38-flash`、`glm-53`、`glm-53-flash`、`doubao-seed-2-0-pro`、`qwen3.8-max`、`deepseek-v41-flash`、`kimi-k3`、`qwen4-max`、`kimi-k31`。
+- **底层透明路由与 429 双通道切换**：界面只展示真实模型 ID；其中 `deepseek-v41-flash` 底层优先走同后端官方 L0 通道（`dm-auto-model/text.L0`，实跑 `deepseek-v4.1-flash-low-latency-1017`、同费率 `2 pt/k`、不易 429 且支持工具回图），`deepseek-v41-flash` / `qwen4-max` / `kimi-k31` 任一通道遇长冷却 429 时自动无感切换至同后端备用通道。
+- **思考强度按后端族精确匹配（全部 12 款实测支持思考控制）**：`glm-53` / `glm-53-flash`（常开 `low / medium / high`）、`kimi-k31`（可关闭 `off / low / medium / high`）、`deepseek-v4-pro` / `deepseek-v41-flash`（`off / high / max`）、`qwen38-flash` / `qwen3.8-max` / `qwen4-max` / `qwen3.5-35b-a3b` / `qwen3.5-27b` / `doubao-seed-2-0-pro` / `kimi-k3`（开关 `off / on`）；关闭思考时显式下发 `reasoning_effort: "none"` + `thinking: { type: "disabled" }`。
+- **图文多模态与工具回图**：10 款视觉模型支持用户消息图片（`deepseek-v4-pro` / `glm-53` 纯文本，切换时自动图片降级避免 400）；7 款实测支持工具结果图片（`deepseek-v41-flash`、`qwen38-flash`、`qwen3.8-max`、`qwen4-max`、`kimi-k31`、`qwen3.5-27b`、`doubao-seed-2-0-pro`），其余自动安全降级（`qwen3.5-35b-a3b` 对工具图片会超时，已显式排除）。
 
 ## 配置
 

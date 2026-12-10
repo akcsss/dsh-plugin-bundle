@@ -34,7 +34,15 @@ import {
   type GatewayToken,
 } from './auth.ts'
 import { abortBrowserLogin, loginWithBrowser, type BrowserLoginResult } from './browser-login.ts'
-import { discoverDumateCatalog, reasoningSpecFor, type DumateModel } from './catalog.ts'
+import {
+  canonicalModelId,
+  discoverDumateCatalog,
+  fallbackWireModelId,
+  reasoningSpecFor,
+  resolveWireModelId,
+  wireSupportsToolImage,
+  type DumateModel,
+} from './catalog.ts'
 import { credentialOptionsFrom, current, type Config, type CredentialOptions } from './config.ts'
 import {
   drawGrowthLottery,
@@ -264,7 +272,7 @@ function parseRetryAfterMs(response: Response): number | undefined {
   return undefined
 }
 
-function formatCooldownHint(ms: number, modelId?: string): string {
+function formatCooldownHint(ms: number): string {
   const totalMinutes = Math.max(1, Math.ceil(ms / 60_000))
   const duration = totalMinutes >= 60
     ? `${(totalMinutes / 60).toFixed(totalMinutes % 60 === 0 ? 0 : 1)} 小时`
@@ -272,13 +280,10 @@ function formatCooldownHint(ms: number, modelId?: string): string {
   const resume = new Date(Date.now() + ms)
   const pad = (n: number) => String(n).padStart(2, '0')
   const clock = `${pad(resume.getHours())}:${pad(resume.getMinutes())}`
-  const alt = modelId?.toLowerCase() === 'deepseek-v41-flash'
-    ? 'DeepSeek-V4.1 Flash · 自动 L0（dm-auto-model/text.L0，独立限流桶）或 Qwen3.8-Flash / Qwen3.8-Max'
-    : 'Qwen3.8-Flash / Qwen3.8-Max / Qwen3.5 等可用模型'
-  return `预计冷却约 ${duration}（约 ${clock} 恢复），可先切换 ${alt}`
+  return `预计冷却约 ${duration}（约 ${clock} 恢复），可先切换 Qwen3.8-Flash / Qwen3.8-Max / Qwen3.5 等可用模型`
 }
 
-async function errorFromResponse(response: Response, modelId?: string): Promise<LlmError> {
+async function errorFromResponse(response: Response): Promise<LlmError> {
   const text = (await response.text().catch(() => '')).slice(0, 300)
   const status = response.status
   const detail = text.replace(/\s+/g, ' ').trim()
@@ -287,7 +292,7 @@ async function errorFromResponse(response: Response, modelId?: string): Promise<
     ? `百度搭子 HTTP ${status}：${detail}`
     : `百度搭子 HTTP ${status}`
   if (status === 429 && retryAfterMs !== undefined && retryAfterMs >= 60_000) {
-    message = `百度搭子触发用户级限流（HTTP 429），${formatCooldownHint(retryAfterMs, modelId)}`
+    message = `百度搭子触发用户级限流（HTTP 429），${formatCooldownHint(retryAfterMs)}`
   }
   return LlmError.fromFailure({
     message,
@@ -324,6 +329,7 @@ export class DumateRuntime {
   private lastCatalogSignature = ''
   private loginState: DumateLoginState = { state: 'idle', message: '' }
   private loginTask: Promise<void> | undefined
+  private readonly wireCooldowns = new Map<string, number>()
 
   constructor(
     private readonly config: Config,
@@ -355,7 +361,7 @@ export class DumateRuntime {
     const raw = this.overrides.enabledModelIds ?? current(this.config.enabledModelIds)
     const out: string[] = []
     for (const item of raw) {
-      const id = item.trim()
+      const id = canonicalModelId(item)
       if (id.length > 0 && !out.includes(id)) out.push(id)
     }
     return out
@@ -437,13 +443,14 @@ export class DumateRuntime {
    * @returns catalog metadata.
    */
   find(id: string): DumateModel {
-    const hit = this.models().find(model => model.id === id)
+    const canonical = canonicalModelId(id)
+    const hit = this.discoverCatalog().models.find(model => model.id === canonical)
     if (hit !== undefined) return hit
-    const spec = reasoningSpecFor(id)
+    const spec = reasoningSpecFor(canonical)
     return {
-      id,
-      name: id,
-      rawLabel: id,
+      id: canonical,
+      name: canonical,
+      rawLabel: canonical,
       contextWindow: 200_000,
       maxTokens: 32_000,
       supportsImage: false,
@@ -967,25 +974,85 @@ export class DumateRuntime {
    * @param options - the assembled model request.
    * @returns DSH stream chunks.
    */
+  private wireCooldownRemainingMs(wireId: string): number {
+    const key = wireId.toLowerCase()
+    const until = this.wireCooldowns.get(key)
+    if (until === undefined) return 0
+    const rem = until - Date.now()
+    if (rem <= 0) {
+      this.wireCooldowns.delete(key)
+      return 0
+    }
+    return rem
+  }
+
+  private recordWireCooldown(wireId: string, error: unknown): void {
+    const retryMs = (error as { providerRetryAfterMs?: unknown } | null)?.providerRetryAfterMs
+    const status = (error as { status?: unknown } | null)?.status
+    if (status === 429 && typeof retryMs === 'number' && Number.isFinite(retryMs) && retryMs >= 60_000) {
+      this.wireCooldowns.set(wireId.toLowerCase(), Date.now() + Math.round(retryMs))
+    }
+  }
+
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const model = this.find(options.model)
     const creds = this.credentialOptions()
-    const body = await projectChatRequest({
-      model: options.model,
-      modelCap: model.maxTokens,
-      messages: options.messages,
-      ...(options.system === undefined ? {} : { system: options.system }),
-      ...(options.tools === undefined ? {} : { tools: options.tools }),
-      ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
-      ...(model.reasoningSpec === undefined ? {} : { reasoningSpec: model.reasoningSpec }),
-      supportsImage: model.supportsImage,
-      supportsToolImage: model.supportsToolImage,
-      ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
-      ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
-      ...(options.stop === undefined ? {} : { stop: options.stop }),
-      resolveImage: block => this.readImage(block),
-    })
-    const response = await this.post(creds, body, options.signal, true)
+    const primaryWire = resolveWireModelId(options.model)
+    const backupWire = fallbackWireModelId(primaryWire)
+
+    let activeWire = primaryWire
+    let usedBackup = false
+    if (backupWire !== undefined && this.wireCooldownRemainingMs(primaryWire) > 0 && this.wireCooldownRemainingMs(backupWire) === 0) {
+      activeWire = backupWire
+      usedBackup = true
+    }
+
+    const sendForWire = async (wireModelId: string): Promise<Response> => {
+      const body = await projectChatRequest({
+        model: wireModelId,
+        modelCap: model.maxTokens,
+        messages: options.messages,
+        ...(options.system === undefined ? {} : { system: options.system }),
+        ...(options.tools === undefined ? {} : { tools: options.tools }),
+        ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+        ...(model.reasoningSpec === undefined ? {} : { reasoningSpec: model.reasoningSpec }),
+        supportsImage: model.supportsImage,
+        supportsToolImage: wireSupportsToolImage(wireModelId, model.supportsToolImage),
+        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+        ...(options.stop === undefined ? {} : { stop: options.stop }),
+        resolveImage: block => this.readImage(block),
+      })
+      return await this.post(creds, body, options.signal, true)
+    }
+
+    let response: Response
+    try {
+      response = await sendForWire(activeWire)
+    } catch (error) {
+      this.recordWireCooldown(activeWire, error)
+      const status = (error as { status?: unknown } | null)?.status
+      const retryMs = (error as { providerRetryAfterMs?: unknown } | null)?.providerRetryAfterMs
+      if (
+        !usedBackup
+        && backupWire !== undefined
+        && status === 429
+        && typeof retryMs === 'number'
+        && retryMs >= 60_000
+        && options.signal?.aborted !== true
+      ) {
+        activeWire = backupWire
+        usedBackup = true
+        try {
+          response = await sendForWire(activeWire)
+        } catch (backupError) {
+          this.recordWireCooldown(activeWire, backupError)
+          throw backupError
+        }
+      } else {
+        throw error
+      }
+    }
     yield* this.readResponse(response, options.signal)
   }
 
@@ -1041,7 +1108,7 @@ export class DumateRuntime {
       }
       return this.post(creds, body, signal, false)
     }
-    if (!response.ok) throw await errorFromResponse(response, typeof body.model === 'string' ? body.model : undefined)
+    if (!response.ok) throw await errorFromResponse(response)
     return response
   }
 

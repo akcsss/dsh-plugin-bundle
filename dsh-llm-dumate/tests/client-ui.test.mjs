@@ -499,7 +499,7 @@ test('composed lib/client.js requires only react, mounts all 4 UI slots, and sup
     await flush()
 
     const totalModels = rt.status().availableModels.length
-    assert.equal(totalModels, 15)
+    assert.equal(totalModels, 12)
     const initialText = textOf(settingsRoot.tree)
     assert.match(initialText, /百度搭子/)
     assert.match(initialText, /搭子测试号/)

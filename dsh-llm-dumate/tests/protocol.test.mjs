@@ -6,7 +6,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildCookieHeader, decryptCookiePayload, parseCookieString, resolveModelsUrl } from '../lib/auth.js'
 import { findBrowser } from '../lib/browser-login.js'
-import { discoverDumateCatalog, discoverDumateModels, importGatewayModels, normalizeDumateRequestBody } from '../lib/catalog.js'
+import {
+  canonicalModelId,
+  discoverDumateCatalog,
+  discoverDumateModels,
+  fallbackWireModelId,
+  importGatewayModels,
+  normalizeDumateRequestBody,
+  resolveWireModelId,
+  wireSupportsToolImage,
+} from '../lib/catalog.js'
 import { DumateAdapter } from '../lib/adapter.js'
 import { Config } from '../lib/config.js'
 import { DumateRuntime } from '../lib/runtime.js'
@@ -35,9 +44,9 @@ test('cookie header drops analytics domains', () => {
   assert.equal(parseCookieString('a=1; bce-sessionid="x y"').length, 2)
 })
 
-test('built-in roster is pruned to 15 unique/auto models leading with cheapest verified vision model', () => {
+test('built-in roster is pruned to 12 real unique models with transparent wire routing and 429 fallback', () => {
   const models = discoverDumateModels({ userDataDir: '/definitely/missing/dumate', showRate: true })
-  assert.equal(models.length, 15)
+  assert.equal(models.length, 12)
   assert.equal(models[0].id, 'qwen3.5-35b-a3b')
   assert.match(models[0].name, /0\.037pt\/k/)
   assert.equal(models[0].pointsPer1kIn, 0.0045)
@@ -49,15 +58,26 @@ test('built-in roster is pruned to 15 unique/auto models leading with cheapest v
   assert.equal(qwen4.supportsImage, true)
   assert.equal(qwen4.reasoning, true)
   assert.equal(models.find(m => m.id === 'qwen3.8-max')?.pointsPer1kOut, 1.91)
-  assert.equal(models.find(m => m.id === 'dm-auto-model/text.L0')?.supportsToolImage, true)
-  assert.equal(models.find(m => m.id === 'dm-auto-model/text.L2')?.pointsPer1kOut, 15)
-  assert.equal(models.find(m => m.id === 'dm-auto-model/text.L1')?.pointsPer1kOut, 31.26)
+  assert.equal(models.find(m => m.id === 'deepseek-v41-flash')?.supportsToolImage, true)
   assert.equal(models.find(m => m.id === 'doubao-seed-2-0-pro')?.supportsImage, true)
   assert.equal(models.find(m => m.id === 'deepseek-v4-pro')?.supportsImage, false)
   assert.equal(models.find(m => m.id === 'deepseek-v4-pro')?.reasoning, true)
+
+  // Transparent wire routing + legacy canonicalization
+  assert.equal(resolveWireModelId('deepseek-v41-flash'), 'dm-auto-model/text.L0')
+  assert.equal(fallbackWireModelId('dm-auto-model/text.L0'), 'deepseek-v41-flash')
+  assert.equal(fallbackWireModelId('qwen4-max'), 'dm-auto-model/text.L2')
+  assert.equal(fallbackWireModelId('kimi-k31'), 'dm-auto-model/text.L1')
+  assert.equal(canonicalModelId('dm-auto-model/text.L0'), 'deepseek-v41-flash')
+  assert.equal(wireSupportsToolImage('dm-auto-model/text.L0', true), true)
+  assert.equal(wireSupportsToolImage('deepseek-v41-flash', true), false)
+
   for (const hidden of [
     'model-text',
     'model-mm',
+    'dm-auto-model/text.L0',
+    'dm-auto-model/text.L1',
+    'dm-auto-model/text.L2',
     'dm-auto-model/mm.L0',
     'dm-auto-model/mm.L1',
     'dm-auto-model/mm.L2',
@@ -67,7 +87,7 @@ test('built-in roster is pruned to 15 unique/auto models leading with cheapest v
     'ernie-4.5-turbo-vl-32k',
     'qwen3.5-397b-a17b',
   ]) {
-    assert.equal(models.some(m => m.id === hidden), false, `expected ${hidden} to be pruned`)
+    assert.equal(models.some(m => m.id === hidden), false, `expected ${hidden} to be hidden from picker`)
   }
 })
 
@@ -141,8 +161,8 @@ test('imports live /v1/models filtering internal/gated entries and exposes exact
     { id: 'dm-auto-model/text.L0', limit: { input: 1000000, output: 384000 }, modalities: { input: ['text', 'image'], output: ['text'], tool_result: ['text', 'image'] }, thinking: { mode: 'never' } },
   ]
   const filtered = importGatewayModels(sample)
-  assert.deepEqual(filtered.map(m => m.id), ['qwen4-max', 'glm-53-flash', 'kimi-k31', 'dm-auto-model/text.L0'])
-  assert.equal(filtered.find(m => m.id === 'dm-auto-model/text.L0')?.supportsToolImage, true)
+  assert.deepEqual(filtered.map(m => m.id), ['qwen4-max', 'glm-53-flash', 'kimi-k31'])
+  assert.equal(filtered.find(m => m.id === 'qwen4-max')?.supportsToolImage, true)
 
   const customAllowed = importGatewayModels(sample, { allowGated: true })
   assert.equal(customAllowed.some(m => m.id === 'glm-54'), true)
