@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Baidu DuMate",
+    "description": "Connect a signed-in Baidu DuMate account as a primary model provider in DeepSeek Harness, with a settings panel for browser sign-in, verified cookie import, daily check-in, growth-plan tasks & draws, model selection, and a composer status pill."
+  }
+}

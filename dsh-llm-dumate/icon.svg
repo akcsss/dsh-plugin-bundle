@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="dumate-node-a" x1="7" y1="8" x2="20" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F8BFF"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="dumate-node-b" x1="16" y1="15" x2="29" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <rect x="7.5" y="8.5" width="11.5" height="11.5" rx="4.2" stroke="url(#dumate-node-a)" stroke-width="2.2"/>
+  <rect x="17" y="16" width="11.5" height="11.5" rx="4.2" stroke="url(#dumate-node-b)" stroke-width="2.2"/>
+  <circle cx="12.1" cy="13.1" r="1.8" fill="#3B82F6"/>
+  <circle cx="23.9" cy="22.9" r="1.8" fill="#0EA5E9"/>
+</svg>
