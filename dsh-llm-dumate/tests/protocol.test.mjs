@@ -44,9 +44,9 @@ test('cookie header drops analytics domains', () => {
   assert.equal(parseCookieString('a=1; bce-sessionid="x y"').length, 2)
 })
 
-test('built-in roster is pruned to 12 real unique models with transparent wire routing and 429 fallback', () => {
+test('built-in roster is pruned to 8 reliable models with transparent wire routing and 429 fallback', () => {
   const models = discoverDumateModels({ userDataDir: '/definitely/missing/dumate', showRate: true })
-  assert.equal(models.length, 12)
+  assert.equal(models.length, 8)
   assert.equal(models[0].id, 'qwen3.5-35b-a3b')
   assert.match(models[0].name, /0\.037pt\/k/)
   assert.equal(models[0].pointsPer1kIn, 0.0045)
@@ -60,8 +60,6 @@ test('built-in roster is pruned to 12 real unique models with transparent wire r
   assert.equal(models.find(m => m.id === 'qwen3.8-max')?.pointsPer1kOut, 1.91)
   assert.equal(models.find(m => m.id === 'deepseek-v41-flash')?.supportsToolImage, true)
   assert.equal(models.find(m => m.id === 'doubao-seed-2-0-pro')?.supportsImage, true)
-  assert.equal(models.find(m => m.id === 'deepseek-v4-pro')?.supportsImage, false)
-  assert.equal(models.find(m => m.id === 'deepseek-v4-pro')?.reasoning, true)
 
   // Transparent wire routing + legacy canonicalization
   assert.equal(resolveWireModelId('deepseek-v41-flash'), 'dm-auto-model/text.L0')
@@ -73,6 +71,10 @@ test('built-in roster is pruned to 12 real unique models with transparent wire r
   assert.equal(wireSupportsToolImage('deepseek-v41-flash', true), false)
 
   for (const hidden of [
+    'deepseek-v4-pro',
+    'glm-53',
+    'glm-53-flash',
+    'kimi-k3',
     'model-text',
     'model-mm',
     'dm-auto-model/text.L0',
@@ -87,7 +89,7 @@ test('built-in roster is pruned to 12 real unique models with transparent wire r
     'ernie-4.5-turbo-vl-32k',
     'qwen3.5-397b-a17b',
   ]) {
-    assert.equal(models.some(m => m.id === hidden), false, `expected ${hidden} to be hidden from picker`)
+    assert.equal(models.some(m => m.id === hidden), false, `expected ${hidden} to be hidden from default picker`)
   }
 })
 
@@ -161,11 +163,12 @@ test('imports live /v1/models filtering internal/gated entries and exposes exact
     { id: 'dm-auto-model/text.L0', limit: { input: 1000000, output: 384000 }, modalities: { input: ['text', 'image'], output: ['text'], tool_result: ['text', 'image'] }, thinking: { mode: 'never' } },
   ]
   const filtered = importGatewayModels(sample)
-  assert.deepEqual(filtered.map(m => m.id), ['qwen4-max', 'glm-53-flash', 'kimi-k31'])
+  assert.deepEqual(filtered.map(m => m.id), ['qwen4-max', 'kimi-k31'])
   assert.equal(filtered.find(m => m.id === 'qwen4-max')?.supportsToolImage, true)
 
   const customAllowed = importGatewayModels(sample, { allowGated: true })
   assert.equal(customAllowed.some(m => m.id === 'glm-54'), true)
+  assert.equal(customAllowed.some(m => m.id === 'glm-53-flash'), true)
 
   const cat = discoverDumateCatalog({ liveGatewayModels: sample, showRate: true })
   assert.equal(cat.source, 'gateway-live')
@@ -175,7 +178,7 @@ test('imports live /v1/models filtering internal/gated entries and exposes exact
   const glmResolved = await adapter.resolveModel('dumate', 'glm-53-flash')
   assert.deepEqual(glmResolved.reasoning?.efforts.map(e => e.id), ['low', 'medium', 'high'])
   assert.equal(glmResolved.reasoning?.defaultEffort, 'medium')
-  assert.equal(glmResolved.defaultMaxTokens, 65_536)
+  assert.equal(glmResolved.defaultMaxTokens, 32_000)
 
   const kimiResolved = await adapter.resolveModel('dumate', 'kimi-k31')
   assert.deepEqual(kimiResolved.reasoning?.efforts.map(e => e.id), ['off', 'low', 'medium', 'high'])

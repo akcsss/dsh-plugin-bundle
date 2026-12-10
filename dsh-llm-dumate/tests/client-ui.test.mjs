@@ -185,11 +185,11 @@ test('runtime manages status, cookie import, check-in, model selection, and logo
     const configured = rt.configure({
       showRateInModelName: false,
       autoCheckin: false,
-      enabledModelIds: ['qwen3.5-35b-a3b', 'deepseek-v4-pro'],
+      enabledModelIds: ['qwen3.5-35b-a3b', 'qwen38-flash'],
     })
     assert.equal(configured.showRateInModelName, false)
     assert.equal(configured.checkin.autoCheckin, false)
-    assert.deepEqual(configured.availableModels.filter(m => m.enabled).map(m => m.id), ['qwen3.5-35b-a3b', 'deepseek-v4-pro'])
+    assert.deepEqual(configured.availableModels.filter(m => m.enabled).map(m => m.id), ['qwen3.5-35b-a3b', 'qwen38-flash'])
     assert.equal(modelsUpdatedCount >= 2, true)
 
     const afterLogout = rt.logout()
@@ -499,7 +499,7 @@ test('composed lib/client.js requires only react, mounts all 4 UI slots, and sup
     await flush()
 
     const totalModels = rt.status().availableModels.length
-    assert.equal(totalModels, 12)
+    assert.equal(totalModels, 8)
     const initialText = textOf(settingsRoot.tree)
     assert.match(initialText, /百度搭子/)
     assert.match(initialText, /搭子测试号/)
@@ -508,7 +508,7 @@ test('composed lib/client.js requires only react, mounts all 4 UI slots, and sup
     assert.match(initialText, new RegExp(`全部 ${totalModels} 个模型`))
     assert.match(initialText, /qwen3\.5-35b-a3b/)
     assert.match(initialText, /qwen4-max/)
-    assert.match(initialText, /深度思考/)
+    assert.match(initialText, /思考·3档/)
     assert.match(initialText, /同步目录/)
     assert.match(initialText, /成长计划与抽奖/)
     assert.match(initialText, /自动做任务并抽奖/)
