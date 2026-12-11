@@ -12,7 +12,23 @@
 | [`dsh-mistral-pool`](./dsh-mistral-pool) | Mistral Vibe 一级模型供应商与多 Key 池插件：支持官方 `vibe-acp`（`$300` Vibe 池）与直连 HTTP（`$30` Studio 池）一键切换、优先级/权重调度、图形化 Key 管理与 9 款主流模型开箱即用。 |
 | [`agy-context-unlock`](./agy-context-unlock) | 可选的本地解锁脚本。把官方客户端默认的 256K 上下文放到约 1M。它会改写本机 `agy` 二进制，不随插件一起安装。 |
 
-安装插件：
+## 安装
+
+### 方式一：通过 DSH 插件市场（发现页）一键浏览与安装（推荐）
+
+本仓库根目录已提供符合 DSH Format 1 规范的 [`index.json`](./index.json)：
+
+1. 打开 DSH Web 侧栏 **插件（Plugins）** → 在 **实验性插件** 下启用 **自定义插件索引（Custom plugin indexes）**；
+2. 切换到 **发现（Discover）** 标签页 → 点击 **添加索引源（Add index source）**；
+3. 粘贴本仓库地址（**索引文件路径**与 **Git ref** 留空即可）：
+
+```text
+https://github.com/lili-luo/dsh-plugin-bundle
+```
+
+添加后即可在发现页搜索、查看详情、一键安装并在后续发版时直接点击 **更新（Update）**。
+
+### 方式二：通过命令行直接安装单个插件
 
 ```sh
 dsh plugin --profile web add "git+https://github.com/lili-luo/dsh-plugin-bundle.git#main&path:/dsh-llm-antigravity-acp"
