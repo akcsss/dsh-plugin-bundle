@@ -231,6 +231,19 @@
       },
       "versions": [
         {
+          "version": "0.5.2",
+          "publishTimestamp": 1797255623,
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "60d70320a1c39e341afca2b7b2e0ad4fee27f819",
+            "path": "dsh-mistral-pool"
+          }
+        },
+        {
           "version": "0.5.1",
           "publishTimestamp": 1796309011,
           "engines": {
