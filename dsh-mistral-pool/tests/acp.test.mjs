@@ -19,6 +19,7 @@ import {
 import {
   VibeAcpRuntime,
   buildVibeChildEnv,
+  formatToolCatalog,
   prepareRunnerVibeHome,
   reapOrphanVibeProcesses,
   resolveModelSpec,
@@ -563,6 +564,52 @@ test('ACP mode bridges parked tool calls, parallel batches, long-tool relay, and
     assert.deepEqual(step4.find((c) => c.type === 'usage').usage, { inputTokens: 60, outputTokens: 15, cacheReadTokens: 120 })
   } finally {
     await ctx.dispose()
+  }
+})
+
+test('ACP distinguishes outer Vibe main from DSH PTC code and preserves MCP results', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'vibe-ptc-'))
+  const runtime = new VibeAcpRuntime({
+    dshHome: home, sourceVibeHome: join(home, 'none'), parkSettleMs: 5,
+    getUpstream: () => 'https://api.mistral.ai', getVibeCommand: () => FAKE_VIBE_ACP,
+    selectVibeKey: () => makeKey('v1', 300), recordUsage() {},
+  })
+  const description = 'Execute a TypeScript program against the available tools. Takes two required arguments: `code`, the program to execute, and `description`, a short summary of what the program does. Show selected text and images with inspect(...values).'
+  const tool = { name: 'run_code', description, parameters: {
+    type: 'object', properties: { code: { type: 'string' }, description: { type: 'string' } }, required: ['code', 'description'],
+  } }
+  const run = async (sessionId, text, isError = false) => {
+    const options = {
+      sessionId, tools: [tool], provider: 'mistral-vibe', model: 'deepseek-v4-1-flash-1017',
+      system: 'Use run_code to access DSH tools.',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'TRIGGER_PTC' }] }],
+    }
+    const first = await collect(runtime.stream(options))
+    const call = first.find((c) => c.block?.type === 'tool-call').block
+    assert.equal(call.name, 'run_code')
+    assert.equal(JSON.parse(call.arguments).code, 'inspect(6 * 7)')
+    options.messages.push({ role: 'assistant', content: [call] },
+      { role: 'tool', toolCallId: call.id, isError, content: [{ type: 'text', text }] })
+    const second = await collect(runtime.stream(options))
+    assert.equal(second.at(-1).reason.kind, 'stop')
+    return JSON.parse(second.find((c) => c.type === 'text-delta').text)
+  }
+  try {
+    const { result, prompt, server } = await run('success', '42')
+    assert.deepEqual(result, { content: [{ type: 'text', text: '42' }], isError: false })
+    assert.ok(prompt.includes(description))
+    assert.ok(prompt.includes(`async function main() { return await tools.mcp_${server}.run_code(`))
+    assert.ok(prompt.includes('inspect(6 * 7)'))
+    assert.match(prompt, /tools\.file_system/)
+    assert.match(prompt, /not a top-level/)
+    assert.doesNotMatch(formatToolCatalog([{ name: 'read', description: 'Read a file' }], server), /run_code|inspect\(/)
+    const error = await run('error', 'Error: invalid syntax', true)
+    assert.deepEqual(error.result, { content: [{ type: 'text', text: 'Error: invalid syntax' }], isError: true })
+    const empty = await run('empty', '(run_code completed with no output)')
+    assert.equal(empty.result.isError, false)
+    assert.match(empty.result.content[0].text, /completed with no output[\s\S]*inspect\([\s\S]*do not repeat/i)
+  } finally {
+    await runtime.dispose()
   }
 })
 

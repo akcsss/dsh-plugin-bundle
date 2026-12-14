@@ -67,9 +67,26 @@ dsh plugin --profile web add ./dsh-mistral-pool
 - **透明故障轮换**：若模型输出前收到 `401/402/403` 或配额错误，自动将该 Vibe Key 标为 `exhausted` 并用下一把重放当前提示。
 - **图片请求上限与自动卸载**：默认单请求图片预算为 **20 张**（`pixtral-*` 预设为 **8 张**，单个模型可通过 `maxRequestImages` 覆盖；直连模式同时限制 base64 总载荷不超过 `20 MiB`）。超限或收到上游 `HTTP 400 / 错误码 3051` 图片超限错误时，按 `4` 张步长返回 `IMAGE_OFFLOAD_REQUIRED` 交由 `dsh-compaction-image-offload` 自动将最旧图片替换为占位文本（在 `attachments.imageHostPath` 可用时附带本机只读规范化路径与尺寸供模型按需回读）并重试，不误标 Key 耗尽；若 ACP 模式下单条消息超过 `vibe-acp` 本机 `8` 张硬上限（`-31007`），则给出切换直连模式或分批发送的提示。
 
+### ACP 下使用 DSH 的 PTC 工具
+
+从 `0.5.2` 起，插件在会话工具目录中保留完整的 `run_code` 说明。Vibe 顶层调用 `run_typescript`，由它执行外层 `main()`。DSH 的 `run_code` 接收的是内层程序语句，使用 `inspect(...)` 输出结果。例如，使用本次会话工具目录中的实际 `mcp_dsh_…` 名称：
+
+```ts
+async function main() {
+  return await tools.mcp_dsh_abcd1234.run_code({
+    description: "计算并显示六乘七的结果",
+    code: "inspect(6 * 7)",
+  })
+}
+```
+
+读写工作区时，在内层代码中按 DSH 的工具声明使用 `inspect(await tools.name(args))`。Vibe 自带的 `tools.file_system` 不对应 DSH 工作区，仍会被拒绝。若出现 `completed with no output`，先检查操作是否已生效；不要仅因缺少输出而重复执行写入。
+
 ## 代理与计价特性
 
 - **会话粘滞**：优先读取 `x-dsh-session` / `x-session-id` / `x-conversation-id` / `x-affinity`，并按模式（`acp:` / `direct:`）隔离亲和表，保证模式切换不串桶。
+- **直连额度隔离**：从 `0.5.2` 起，Vibe Key 的直连 `402` 和配额型 `429` 只影响直连调度。切回 ACP 可继续使用剩余的 Vibe 额度。加载旧版记录时，插件会自动识别明确的 API 预算耗尽错误（例如 `402` 且错误码为 `2303`），保留手动停用、鉴权失败和 ACP 耗尽记录。直连额度恢复后，可在直连模式下重新启用该 Key。
+- **实时上下文**：ACP 优先使用 `usage_update.used` 和 `size` 计算当前占用；未提供实时数据时按本步增量估计。会话累计用量仅用于计算计费增量，修改模型目录的上下文窗口后会重建对应的 ACP 会话。
 - **按模型记账与折算**：直连 SSE/JSON 与 ACP `usage_update` / `PromptResponse.usage` 均按增量折算为分模型 USD 花费；费率取自 `.dsh-usage-stats.json` 并按 `6.79` RMB/USD 折算。
 - **官方余额探测**：后台定期查询 `/v1/billing/subscription` 与 `/v1/billing/usage`（在当前只返回套餐名的部署中自动退化为本地估算）。
 

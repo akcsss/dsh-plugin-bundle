@@ -662,13 +662,23 @@ export function formatToolCatalog(tools, serverName) {
   const names = vibeProgrammaticNames(tools)
   const lines = [
     '<dsh_tool_catalog>',
-    `Use \`run_typescript\` to call harness tools under \`tools.${group}.<name>(args)\`. Return the value you want back from \`run_typescript\`.`,
+    `At the Vibe level use \`run_typescript\`. Its outer async function main() must return the result of awaiting tools.${group}.<name>(args).`,
+    'Use the DSH tools below for workspace operations and approvals. Vibe tools.file_system is denied and is not the DSH workspace.',
   ]
   for (const tool of tools) {
     const prog = names.get(tool.name) ?? tool.name
-    const desc = String(tool.description || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+    const description = String(tool.description || '').replace(/\s+/g, ' ').trim()
+    // PTC's execution and output contract follows its argument descriptions.
+    const desc = tool.name === 'run_code' ? description : description.slice(0, 140)
     const params = summarizeParams(tool.inputSchema)
     lines.push(`- tools.${group}.${prog}(${params})${desc ? ` — ${desc}` : ''}`)
+  }
+  if (names.has('run_code')) {
+    lines.push(
+      'DSH run_code is not a top-level Vibe tool. Its inner code string contains statements, not another main() function. DSH does not invoke main().',
+      'Inside that string, call only the DSH tools declared in the system prompt, as inspect(await tools.name(args)). Use inspect(value) for visible output; a return value alone is not displayed.',
+      `Example run_typescript code: async function main() { return await tools.${group}.run_code({ description: "Show the result of multiplying numbers", code: "inspect(6 * 7)" }); }`,
+    )
   }
   lines.push('</dsh_tool_catalog>')
   return lines.join('\n')
@@ -732,7 +742,7 @@ export function prepareRunnerVibeHome({ vibeHome, upstream, modelId, modelEntry,
   const group = vibeGroupName(serverName || 'dsh_bridge')
   const bridgePrompt = [
     'You are the model backend of a DeepSeek Harness (DSH) session. DSH owns the conversation, tools, and permissions.',
-    `All DSH tools are exposed through \`run_typescript\` on \`tools.${group}.<tool>(args)\`. Built-in local Vibe tools (read_file, write_file, edit, bash, skill) are disabled/denied and must not be called.`,
+    `DSH tool names in the harness instructions are not top-level Vibe calls. Use \`run_typescript\` and return await tools.${group}.<tool>(args) from its main(). Do not use Vibe tools.file_system or other local tools.`,
     'If a tool returns a `[DSH_RELAY]` notice indicating it is still running in DSH, do NOT call the original tool again; immediately call `await tools.' + group + '.' + AWAIT_TOOL_NAME + '({ call_id })` to await its completion.',
     'The first prompt opens with `<dsh_context>` (complete system prompt and tool catalog) and optional `<dsh_history>` (earlier turns). Continue from the latest user or tool input without repeating finished work.',
   ].join('\n')
@@ -961,8 +971,8 @@ function contextBlock(system, tools, serverName) {
       ? `Execute DSH tools inside \`run_typescript\` via \`tools.${vibeGroupName(serverName)}.<name>(args)\`. Built-in local Vibe tools (read_file, write_file, edit, bash, skill) are denied.`
       : 'No tools are provided for this request. Answer directly without calling tools.',
   ]
-  if (catalog) parts.push(catalog)
   if (system) parts.push(system)
+  if (catalog) parts.push(catalog)
   return `<dsh_context>\n${parts.join('\n\n')}\n</dsh_context>\n\n`
 }
 
@@ -2038,6 +2048,10 @@ export class VibeAcpRuntime {
       const call = pending.get(msg.toolCallId)
       pending.delete(msg.toolCallId)
       const result = await formatToolResult(msg, supportsImages, this.host.resolveImage, this.host.resolveFilePath, this.host.resolveImagePath)
+      if (call.name === 'run_code' && !result.isError && result.content.length === 1
+        && result.content[0].text?.trim() === '(run_code completed with no output)') {
+        result.content[0].text += '\nDSH only displays inspect(...) output. Put statements directly in code, without a main() wrapper. Side effects may have occurred; verify the current state and do not repeat writes.'
+      }
       call.result.resolve(result)
     }
     return true

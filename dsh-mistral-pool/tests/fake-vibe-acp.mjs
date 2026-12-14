@@ -100,6 +100,16 @@ async function handlePrompt(rpcId, params) {
 
   try {
     const current = params.prompt.at(-1)?.text ?? ''
+    if (current === 'TRIGGER_PTC') {
+      const result = await mcpPost('tools/call', {
+        name: 'run_code', arguments: { description: 'Show the result of multiplying numbers', code: 'inspect(6 * 7)' },
+      })
+      sendNotify('session/update', { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ result, prompt: text, server: mcpConfig.name }) },
+      } })
+      send({ id: rpcId, result: { stopReason: 'end_turn' } })
+      return
+    }
     if (current.startsWith('TRIGGER_USAGE')) {
       if (current.includes('GAUGE_ONLY')) {
         sendNotify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 80_000, size: 65_536 } })
