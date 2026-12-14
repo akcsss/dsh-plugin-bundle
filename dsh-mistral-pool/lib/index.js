@@ -327,6 +327,7 @@ export function enableKey(store, id) {
   record.status = 'active'
   record.exhaustedAt = 0
   record.lastError = ''
+  delete record.directExhaustion
   return record
 }
 
@@ -375,6 +376,7 @@ export function updateKey(store, id, input = {}) {
         409,
       )
     }
+    if (record.key !== rawKey) delete record.directExhaustion
     record.key = rawKey
   }
 
@@ -571,10 +573,8 @@ export function eligibleKeysForMode(keys, options = {}) {
   const scope = options.directKeyScope ?? 'auto'
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now()
   const studioOnly = scope === 'studio' || (scope === 'auto' && nowMs >= DIRECT_API_CUTOFF_MS)
-  if (studioOnly && list.some((k) => keyKindOf(k) === 'studio')) {
-    return list.filter((k) => keyKindOf(k) === 'studio' && isUsable(k))
-  }
-  return list.filter(isUsable)
+  const restrictToStudio = studioOnly && list.some((k) => keyKindOf(k) === 'studio')
+  return list.filter((k) => isUsable(k) && !k.directExhaustion && (!restrictToStudio || keyKindOf(k) === 'studio'))
 }
 
 /** Mask a key for display: provider prefix plus the last four characters. */
@@ -1419,12 +1419,23 @@ export async function loadStore(dshHome) {
   }
   try {
     const parsed = JSON.parse(raw)
+    const keys = Array.isArray(parsed.keys) ? parsed.keys : []
+    // 0.5.1 stored direct HTTP errors as "<status>: <body>" on the whole
+    // credential. Only recover explicit API-budget errors, never manual stops.
+    for (const key of keys) {
+      if (key?.status !== 'exhausted' || keyKindOf(key) !== 'vibe' || key.directExhaustion) continue
+      if (!/^402:\s*.*(?:api[ _-]+budget[ _-]+exhausted|"code"\s*:\s*"?2303\b)/is.test(key.lastError)) continue
+      key.directExhaustion = { at: key.exhaustedAt, error: key.lastError }
+      key.status = 'active'
+      key.exhaustedAt = 0
+      key.lastError = ''
+    }
     return {
       ...emptyStore(),
       ...parsed,
       mode: parsed.mode === 'direct' ? 'direct' : 'acp',
       directKeyScope: parsed.directKeyScope === 'studio' || parsed.directKeyScope === 'all' ? parsed.directKeyScope : 'auto',
-      keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+      keys,
     }
   } catch {
     // Keep the bytes for inspection, then start from a clean store so the
@@ -1506,6 +1517,7 @@ export function publicState(store, acpStatus = null, extra = {}) {
     keys: (store.keys ?? []).map((key) => {
       const face = Number(key.faceUsd ?? 0) || 0
       const officialUsd = billingBalance(key)
+      const direct = mode === 'direct' && key.status === 'active' ? key.directExhaustion : null
       return {
         id: key.id,
         kind: keyKindOf(key),
@@ -1524,10 +1536,10 @@ export function publicState(store, acpStatus = null, extra = {}) {
         tokens: key.tokens ?? { input: 0, output: 0, cached: 0 },
         models: key.models ?? {},
         requests: key.requests ?? 0,
-        status: key.status ?? 'active',
-        lastError: key.lastError ?? '',
+        status: direct ? 'exhausted' : key.status ?? 'active',
+        lastError: direct?.error ?? key.lastError ?? '',
         lastUsedAt: key.lastUsedAt ?? 0,
-        exhaustedAt: key.exhaustedAt ?? 0,
+        exhaustedAt: direct?.at ?? key.exhaustedAt ?? 0,
         current: key.id === currentId,
         unpriced: Boolean(key.unpriced),
         sessions: sessions[key.id] ?? 0,
@@ -1537,21 +1549,29 @@ export function publicState(store, acpStatus = null, extra = {}) {
   }
 }
 
-/** Mark one key unusable and move the cursor to the next usable one. */
-export function exhaust(store, keyRecord, reason) {
+/** Direct API quota on a Vibe credential is independent of its ACP budget. */
+export function exhaust(store, keyRecord, reason, { directQuota = false } = {}) {
   if (!keyRecord) return null
-  keyRecord.status = 'exhausted'
-  keyRecord.exhaustedAt = Date.now()
-  keyRecord.lastError = String(reason ?? '').slice(0, 400)
+  const directOnly = directQuota && keyKindOf(keyRecord) === 'vibe'
+  const error = String(reason ?? '').slice(0, 400)
+  if (directOnly) {
+    keyRecord.directExhaustion = { at: Date.now(), error }
+  } else {
+    keyRecord.status = 'exhausted'
+    keyRecord.exhaustedAt = Date.now()
+    keyRecord.lastError = error
+  }
   // Only the conversations pinned to this key move on; everyone else keeps
   // their key and their prompt cache.
   if (store.affinity) {
     for (const [affinity, id] of Object.entries(store.affinity)) {
-      if (id === keyRecord.id) delete store.affinity[affinity]
+      if (id === keyRecord.id && (!directOnly || affinity.startsWith('direct:'))) delete store.affinity[affinity]
     }
   }
-  const next = pickNext(store.keys, keyRecord.id)
-  store.currentId = next?.id ?? null
+  const next = directOnly
+    ? leastLoaded(eligibleKeysForMode(store.keys, { mode: 'direct', directKeyScope: store.directKeyScope }), store.affinity)
+    : pickNext(store.keys, keyRecord.id)
+  if (!directOnly || store.mode === 'direct') store.currentId = next?.id ?? null
   return next
 }
 
@@ -1880,7 +1900,10 @@ export function apply(ctx, config = {}) {
       mode: store.mode,
       directKeyScope: store.directKeyScope,
     })
-    if (eligible.length === 0) return
+    if (eligible.length === 0) {
+      store.currentId = null
+      return
+    }
     const maxPriority = Math.max(...eligible.map(keyPriorityOf))
     const topTier = eligible.filter((k) => keyPriorityOf(k) === maxPriority)
     if (!topTier.some((k) => k.id === store.currentId)) {
@@ -2176,7 +2199,9 @@ export function apply(ctx, config = {}) {
       lastStatus = upstream.status
       lastBody = text
       if (isKeyExhausted(upstream.status, text)) {
-        const next = exhaust(store, key, `${upstream.status}: ${text.slice(0, 200)}`)
+        const next = exhaust(store, key, `${upstream.status}: ${text.slice(0, 200)}`, {
+          directQuota: upstream.status === 402 || upstream.status === 429,
+        })
         alignCurrentCursor()
         logger?.warn?.(`mistral-pool: key ${key.id} (${key.account}) unusable (${upstream.status}); next=${next?.id ?? 'none'}`)
         // Rotation must survive a crash, so this one writes through instead of
@@ -2261,7 +2286,7 @@ export function apply(ctx, config = {}) {
         }
         case 'set-current':
           if (!keyRecord) { sendJson(res, 404, { error: 'unknown key' }, cors); return }
-          keyRecord.status = 'active'
+          enableKey(store, keyRecord.id)
           store.currentId = keyRecord.id
           break
         case 'mark-exhausted':
@@ -2270,9 +2295,7 @@ export function apply(ctx, config = {}) {
           break
         case 'reactivate':
           if (!keyRecord) { sendJson(res, 404, { error: 'unknown key' }, cors); return }
-          keyRecord.status = 'active'
-          keyRecord.exhaustedAt = 0
-          keyRecord.lastError = ''
+          enableKey(store, keyRecord.id)
           if (!store.currentId) store.currentId = keyRecord.id
           break
         case 'reset-stats':

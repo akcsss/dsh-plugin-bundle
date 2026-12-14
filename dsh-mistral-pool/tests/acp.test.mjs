@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { chmodSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -11,6 +12,7 @@ import {
   apply,
   eligibleKeysForMode,
   keyKindOf,
+  loadStore,
   publicState,
   selectKey,
 } from '../lib/index.js'
@@ -321,6 +323,79 @@ test('apply wires llm/stream waterfall, set-mode toggle, and Vibe key pool routi
   } finally {
     await ctx.dispose()
   }
+})
+
+test('direct API exhaustion survives reload without blocking the Vibe key in ACP', async () => {
+  let hits = 0
+  const upstream = createServer((req, res) => {
+    hits++
+    res.writeHead(402, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: { code: '2303', message: 'API budget exhausted' } }))
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const home = await mkdtemp(join(tmpdir(), 'pool-direct-exhaustion-'))
+  const port = 28565
+  const url = `http://127.0.0.1:${port}`
+  const file = join(home, 'mistral-pool.json')
+  await writeFile(file, JSON.stringify({
+    port, mode: 'direct', billingProbe: false, upstream: `http://127.0.0.1:${upstream.address().port}`,
+    currentId: 'v1', keys: [makeKey('v1', 150, { kind: 'vibe' })],
+    affinity: { 'acp:h:chat': 'v1', 'direct:h:chat': 'v1' },
+  }))
+  const ctx = makeMockCtx()
+  apply(ctx, { home, vibeCommand: FAKE_VIBE_ACP, sourceVibeHome: join(home, 'none') })
+  const action = async (action, params = {}) => {
+    const res = await fetch(`${url}/__pool/action`, {
+      method: 'POST', headers: { 'x-dsh-pool': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ action, ...params }),
+    })
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal((await fetch(`${url}/v1/responses`, { method: 'POST', body: '{}' })).status, 402)
+    const saved = JSON.parse(await readFile(file, 'utf8'))
+    assert.equal(saved.keys[0].status, 'active')
+    assert.deepEqual(saved.affinity, { 'acp:h:chat': 'v1' })
+    const direct = await action('reload')
+    assert.equal(direct.keys[0].status, 'exhausted')
+    assert.match(direct.keys[0].lastError, /2303/)
+    assert.equal((await fetch(`${url}/v1/responses`, { method: 'POST', body: '{}' })).status, 402)
+    assert.equal(hits, 1)
+    const acp = await action('set-mode', { mode: 'acp' })
+    assert.equal(acp.keys[0].status, 'active')
+    assert.equal(acp.currentId, 'v1')
+    const chunks = await collect(ctx.runWaterfall('llm/stream', {
+      provider: 'mistral', model: 'deepseek-v4-1-flash-1017', sessionId: 'chat',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+    }, async function* () {}))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    assert.equal((await action('set-mode', { mode: 'direct' })).keys[0].status, 'exhausted')
+    assert.equal((await action('reactivate', { id: 'v1' })).keys[0].status, 'active')
+  } finally {
+    await ctx.dispose()
+    await new Promise((resolve) => upstream.close(resolve))
+  }
+})
+
+test('only migrate unambiguous legacy API budget errors on exhausted Vibe keys', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'pool-legacy-api-'))
+  const lastError = '402: {"error":{"code":"2303","message":"API budget exhausted"}}'
+  const exhausted = { status: 'exhausted', lastError, exhaustedAt: 1234 }
+  await writeFile(join(home, 'mistral-pool.json'), JSON.stringify({ keys: [
+    makeKey('v1', 150, exhausted),
+    makeKey('v2', 300, { ...exhausted, lastError: '402: billing_api_budget_exhausted' }),
+    makeKey('v3', 300, { ...exhausted, lastError: 'Provider billing denied (HTTP 402): insufficient credits' }),
+    makeKey('v4', 300, { ...exhausted, lastError: 'manual' }),
+    makeKey('v5', 300, { ...exhausted, status: 'disabled' }),
+    makeKey('s1', 30, exhausted),
+  ] }))
+  const store = await loadStore(home)
+  assert.deepEqual(eligibleKeysForMode(store.keys, { mode: 'acp' }).map(k => k.id), ['v1', 'v2'])
+  assert.deepEqual(eligibleKeysForMode(store.keys, { mode: 'direct', directKeyScope: 'all' }), [])
+  assert.equal(publicState({ ...store, mode: 'direct' }).keys[0].exhaustedAt, 1234)
+  assert.equal(publicState(store).keys[0].lastError, '')
 })
 
 test('ACP mode rotates past 402 Vibe key exhaustion without consuming $30 Studio keys', async () => {
