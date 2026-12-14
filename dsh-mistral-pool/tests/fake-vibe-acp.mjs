@@ -99,6 +99,39 @@ async function handlePrompt(rpcId, params) {
   }
 
   try {
+    const current = params.prompt.at(-1)?.text ?? ''
+    if (current.startsWith('TRIGGER_USAGE')) {
+      if (current.includes('GAUGE_ONLY')) {
+        sendNotify('session/update', { sessionId, update: { sessionUpdate: 'usage_update', used: 80_000, size: 65_536 } })
+        sendNotify('session/update', { sessionId, update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'gauge' },
+        } })
+        send({ id: rpcId, result: { stopReason: 'end_turn' } })
+        return
+      }
+      const input = turnCount === 1 ? 2_074_818 : 90_000
+      const cached = turnCount === 1 ? 1_936_896 : 60_000
+      cumPrompt += input
+      cumCached += cached
+      cumOutput += 15
+      const update = {
+        sessionUpdate: 'usage_update',
+        size: 1_048_576,
+        used: turnCount === 1 ? 180_000 : 75_000,
+        _meta: { promptTokens: cumPrompt, completionTokens: cumOutput, cachedTokens: cumCached },
+      }
+      sendNotify('session/update', { sessionId, update })
+      if (current.includes('TRIGGER_USAGE_COMPACT')) {
+        sendNotify('session/update', { sessionId, update: { ...update, used: 12_000 } })
+      }
+      sendNotify('session/update', { sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `turn ${turnCount}` },
+      } })
+      const usage = { inputTokens: input, cachedReadTokens: cached, outputTokens: 15 }
+      send({ id: rpcId, result: { stopReason: 'end_turn', usage: current.includes('META_ONLY') ? undefined : usage } })
+      return
+    }
+
     if (text.includes('TRIGGER_UPSTREAM_3051')) {
       send({
         id: rpcId,
@@ -364,7 +397,7 @@ async function onMessage(msg) {
         result: {
           protocolVersion: 1,
           agentCapabilities: { loadSession: true, promptCapabilities: { image: true, audio: false, embeddedContext: true } },
-          agentInfo: { name: '@mistralai/mistral-vibe', title: 'Mistral Vibe', version: '3.1.3-fake' },
+          agentInfo: { name: '@mistralai/mistral-vibe', title: 'Mistral Vibe', version: process.env.MISTRAL_API_KEY?.includes('modern') ? '3.2.3' : '3.1.3-fake' },
         },
       })
       break

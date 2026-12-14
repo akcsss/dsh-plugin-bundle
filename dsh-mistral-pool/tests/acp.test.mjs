@@ -173,6 +173,56 @@ test('prepareRunnerVibeHome writes isolated VIBE_HOME with positive auto_compact
   assert.match(codeToml, /alias = "codestral-latest"[\s\S]*thinking = "off"[\s\S]*thinking_levels = \["off"\][\s\S]*supports_images = false[\s\S]*max_context_length = 256000[\s\S]*auto_compact_threshold = 230400/)
 })
 
+test('ACP runner honors catalog windows for known, preset and custom models', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'vibe-window-'))
+  const modelEntry = { contextWindow: 65_536 }
+  for (const id of ['deepseek-v4-1-flash-1017', 'codestral-latest', 'custom-model']) {
+    const spec = resolveModelSpec(id, modelEntry)
+    assert.equal(spec.maxContextLength, 65_536)
+    assert.equal(spec.autoCompactThreshold, 58_982)
+  }
+  prepareRunnerVibeHome({ vibeHome: home, modelId: 'custom-model', modelEntry, sourceVibeHome: join(home, 'none') })
+  const toml = await readFile(join(home, 'config.toml'), 'utf8')
+  assert.match(toml, /alias = "custom-model"[\s\S]*max_context_length = 65536\nauto_compact_threshold = 58982/)
+})
+
+test('ACP reports live context, bills only new tokens, and resets the baseline on rebuild', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'vibe-usage-'))
+  const charges = []
+  let contextWindow = 1_048_576
+  const runtime = new VibeAcpRuntime({
+    dshHome: home, sourceVibeHome: join(home, 'none'),
+    getUpstream: () => 'https://api.mistral.ai', getVibeCommand: () => FAKE_VIBE_ACP,
+    getModelEntry: () => ({ contextWindow }),
+    selectVibeKey: () => makeKey('modern', 150),
+    recordUsage: (_key, _model, usage) => charges.push(usage),
+  })
+  const messages = []
+  const prompt = async (text) => {
+    messages.push({ role: 'user', content: [{ type: 'text', text }] })
+    const chunks = await collect(runtime.stream({ provider: 'mistral', model: 'deepseek-v4-1-flash-1017', sessionId: 'usage', messages }))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    return chunks.find((c) => c.type === 'usage').usage
+  }
+  try {
+    const first = await prompt('TRIGGER_USAGE')
+    assert.equal(first.inputTokens + first.cacheReadTokens, 180_000)
+    assert.ok(first.cacheReadTokens <= 180_000)
+    assert.deepEqual(charges[0], { input: 2_074_818, cached: 1_936_896, output: 15 })
+    assert.deepEqual(await prompt('TRIGGER_USAGE'), { inputTokens: 15_000, cacheReadTokens: 60_000, outputTokens: 15 })
+    const compacted = await prompt('TRIGGER_USAGE_COMPACT META_ONLY')
+    assert.equal(compacted.inputTokens + compacted.cacheReadTokens, 12_000)
+    assert.deepEqual(charges.slice(1), Array(2).fill({ input: 90_000, cached: 60_000, output: 15 }))
+    contextWindow = 524_288
+    assert.deepEqual(await prompt('TRIGGER_USAGE META_ONLY'), first)
+    assert.deepEqual(charges[3], charges[0])
+    assert.deepEqual(await prompt('TRIGGER_USAGE GAUGE_ONLY'), { inputTokens: 65_536, cacheReadTokens: 0, outputTokens: 0 })
+    assert.equal(charges.length, 4)
+  } finally {
+    await runtime.dispose()
+  }
+})
+
 test('buildVibeChildEnv strips ambient secrets and sets VIBE_HOME and MISTRAL_API_KEY', () => {
   const env = buildVibeChildEnv({
     vibeHome: '/tmp/vibe-iso',
@@ -417,6 +467,7 @@ test('ACP mode bridges parked tool calls, parallel batches, long-tool relay, and
       }, async function* () {}),
     )
     assert.equal(step3.at(-1).reason.kind, 'tool-calls')
+    assert.deepEqual(step3.find((c) => c.type === 'usage').usage, { inputTokens: 60, outputTokens: 20, cacheReadTokens: 40 })
     const parallelCalls = step3.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block)
     assert.equal(parallelCalls.length, 2)
 
@@ -434,6 +485,7 @@ test('ACP mode bridges parked tool calls, parallel batches, long-tool relay, and
     )
     assert.equal(step4.at(-1).reason.kind, 'stop')
     assert.equal(step4.find((c) => c.type === 'text-delta').text, 'parallel:A+B')
+    assert.deepEqual(step4.find((c) => c.type === 'usage').usage, { inputTokens: 60, outputTokens: 15, cacheReadTokens: 120 })
   } finally {
     await ctx.dispose()
   }

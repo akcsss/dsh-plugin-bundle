@@ -519,6 +519,13 @@ export function buildVibeChildEnv({ vibeHome, apiKey, extraEnv = {}, base = proc
 export function resolveModelSpec(modelId, modelEntry) {
   const raw = String(modelId || 'zai-glm-5-3').trim()
   const maxRequestImages = resolveMaxRequestImages(raw, modelEntry)
+  const spec = defaultModelSpec(raw, maxRequestImages)
+  const window = Number(modelEntry?.contextWindow)
+  if (!Number.isSafeInteger(window) || window <= 0 || window === spec.maxContextLength) return spec
+  return { ...spec, maxContextLength: window, autoCompactThreshold: Math.max(1, Math.floor(window * 0.9)) }
+}
+
+function defaultModelSpec(raw, maxRequestImages) {
   if (KNOWN_MODELS[raw]) return { ...KNOWN_MODELS[raw], maxRequestImages }
   const preset = presetForModel(raw)
   if (preset) {
@@ -709,7 +716,7 @@ function buildModelsToml(spec) {
 }
 
 /** Write isolated `VIBE_HOME` config, custom `dsh-bridge` agent profile, and cached discovery files. */
-export function prepareRunnerVibeHome({ vibeHome, upstream, modelId, effort, serverName, sourceVibeHome = join(homedir(), '.vibe') }) {
+export function prepareRunnerVibeHome({ vibeHome, upstream, modelId, modelEntry, effort, serverName, sourceVibeHome = join(homedir(), '.vibe') }) {
   mkdirSync(vibeHome, { recursive: true, mode: 0o700 })
   mkdirSync(join(vibeHome, 'prompts'), { recursive: true })
   mkdirSync(join(vibeHome, 'agents'), { recursive: true })
@@ -742,7 +749,7 @@ export function prepareRunnerVibeHome({ vibeHome, upstream, modelId, effort, ser
     'utf8',
   )
 
-  const baseSpec = resolveModelSpec(modelId)
+  const baseSpec = resolveModelSpec(modelId, modelEntry)
   const resolvedEffort = resolveVibeEffort(effort, baseSpec.thinkingLevels)
   const spec = { ...baseSpec, thinking: resolvedEffort }
   const apiBase = resolveMistralApiBase(upstream)
@@ -1104,9 +1111,11 @@ async function formatToolResult(msg, supportsImages, resolveImage, resolveFilePa
   return { content, isError: msg.isError === true }
 }
 
+const validCount = (value) => Number.isSafeInteger(value) && value >= 0
+
 /** One active ACP turn spanning 1+ DSH tool-loop steps. */
 class AcpTurn {
-  constructor(sessionTag, generation) {
+  constructor(sessionTag, generation, sessionUsage, contextWindow) {
     this.sessionTag = sessionTag
     this.generation = generation
     this.events = new AsyncQueue()
@@ -1116,8 +1125,10 @@ class AcpTurn {
     this.settled = false
     this.produced = false
     this.nextCall = 0
-    this.reportedUsage = { prompt: 0, output: 0, cached: 0 }
-    this.latestUsage = { prompt: 0, output: 0, cached: 0 }
+    this.sessionUsage = sessionUsage
+    this.startUsage = { ...sessionUsage }
+    this.latestUsage = this.startUsage
+    this.contextWindow = contextWindow
   }
 
   park(name, args) {
@@ -1133,20 +1144,29 @@ class AcpTurn {
     return call
   }
 
-  recordUsageSnapshot({ prompt, output, cached }) {
-    const p = Math.max(this.latestUsage.prompt, Number(prompt ?? 0) || 0)
-    const o = Math.max(this.latestUsage.output, Number(output ?? 0) || 0)
-    const c = Math.max(this.latestUsage.cached, Number(cached ?? 0) || 0)
-    this.latestUsage = { prompt: p, output: o, cached: Math.min(c, p) }
+  recordResponse(usage, cumulative) {
+    // Vibe 3.1.x returned session totals. Newer PromptResponse counters are
+    // relative to the prompt start, including any steps already billed at park.
+    const value = (field, count) => validCount(count)
+      ? (cumulative ? count : this.startUsage[field] + count)
+      : this.latestUsage[field]
+    this.latestUsage = {
+      prompt: value('prompt', usage.inputTokens),
+      output: value('output', usage.outputTokens),
+      cached: value('cached', usage.cachedReadTokens),
+    }
   }
 
   consumeUsageDelta() {
-    const totalInput = Math.max(0, this.latestUsage.prompt - this.reportedUsage.prompt)
-    const output = Math.max(0, this.latestUsage.output - this.reportedUsage.output)
-    const cached = Math.min(totalInput, Math.max(0, this.latestUsage.cached - this.reportedUsage.cached))
-    this.reportedUsage = { ...this.latestUsage }
-    if (totalInput === 0 && output === 0 && cached === 0) return null
-    return { totalInput, uncachedInput: Math.max(0, totalInput - cached), output, cached }
+    const input = Math.max(0, this.latestUsage.prompt - this.sessionUsage.prompt)
+    const output = Math.max(0, this.latestUsage.output - this.sessionUsage.output)
+    const cached = Math.min(input, Math.max(0, this.latestUsage.cached - this.sessionUsage.cached))
+    Object.assign(this.sessionUsage, this.latestUsage)
+    // The context gauge can shrink after compaction. Consume it only once so
+    // a later step without an update falls back to its own token delta.
+    const pressure = Math.min(this.contextUsed ?? input, this.contextWindow)
+    this.contextUsed = undefined
+    return { input, output, cached, pressure }
   }
 
   onUpdate(update) {
@@ -1154,12 +1174,12 @@ class AcpTurn {
     const kind = update.sessionUpdate
     if (kind === 'usage_update') {
       const meta = isRecord(update._meta) ? update._meta : {}
-      if (typeof meta.promptTokens === 'number' || typeof meta.completionTokens === 'number') {
-        this.recordUsageSnapshot({
-          prompt: meta.promptTokens,
-          output: meta.completionTokens,
-          cached: meta.cachedTokens,
-        })
+      if (validCount(update.size) && update.size > 0) this.contextWindow = update.size
+      if (validCount(update.used)) this.contextUsed = update.used
+      this.latestUsage = {
+        prompt: validCount(meta.promptTokens) ? meta.promptTokens : this.latestUsage.prompt,
+        output: validCount(meta.completionTokens) ? meta.completionTokens : this.latestUsage.output,
+        cached: validCount(meta.cachedTokens) ? meta.cachedTokens : this.latestUsage.cached,
       }
       return
     }
@@ -1498,6 +1518,7 @@ export class VibeAcpRuntime {
       const modelEntry = this.host.getModelEntry?.(options.model)
       const modelSpec = resolveModelSpec(options.model, modelEntry)
       const effort = resolveVibeEffort(options.reasoningEffort, modelSpec.thinkingLevels)
+      const fingerprint = digestValue({ system: split.system, tools, model: options.model, effort, contextWindow: modelSpec.maxContextLength })
       const countQuantum = Number.isSafeInteger(this.host.imageOffloadCountQuantum) && this.host.imageOffloadCountQuantum > 0
         ? this.host.imageOffloadCountQuantum
         : DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM
@@ -1522,7 +1543,7 @@ export class VibeAcpRuntime {
 
       // Path 1: Resume a parked turn waiting on DSH tool execution.
       if (conv.turn && conv.turn.pendingCalls.size > 0) {
-        const sameFingerprint = conv.fingerprint === this.#fingerprint(split.system, tools, options.model, effort)
+        const sameFingerprint = conv.fingerprint === fingerprint
         const alive = Boolean(conv.sessionId && conv.runner?.alive)
         if (sameFingerprint && alive && historyPrefixIntact(conv, split.messages)) {
           const delivered = await this.#deliverResults(conv, split.messages, modelSpec.supportsImages)
@@ -1577,7 +1598,6 @@ export class VibeAcpRuntime {
           throw new AcpError('dsh-mistral-pool (ACP): 没有可用的 $300 Vibe Key（可用 key 已耗尽或停用）。', 'QUOTA', { status: 402 })
         }
 
-        const fingerprint = this.#fingerprint(split.system, tools, options.model, effort)
         const plan = this.#planPrompt(conv, fingerprint, split.messages, selectedKey.id, options.provider)
 
         if (plan.rebuild) {
@@ -1586,7 +1606,7 @@ export class VibeAcpRuntime {
           conv.model = options.model
           conv.effort = effort
           conv.fingerprint = fingerprint
-          await this.#openSession(conv, options.model, effort, tools, selectedKey, signal)
+          await this.#openSession(conv, options.model, modelEntry, effort, tools, selectedKey, signal)
         }
 
         const blocks = plan.rebuild
@@ -1607,7 +1627,7 @@ export class VibeAcpRuntime {
         conv.knownIds = messageIds(split.messages)
         conv.knownDigests = split.messages.map(digestMessage)
         conv.toolCalls.clear()
-        const turn = new AcpTurn(conv.tag, ++conv.turnGeneration)
+        const turn = new AcpTurn(conv.tag, ++conv.turnGeneration, conv.sessionUsage, modelSpec.maxContextLength)
         conv.turn = turn
         this.#startPrompt(conv, turn, promptBlocks)
 
@@ -1694,10 +1714,6 @@ export class VibeAcpRuntime {
     )
   }
 
-  #fingerprint(system, tools, model, effort) {
-    return digestValue({ system, tools, model, effort })
-  }
-
   #isOwnMessage(conv, message, provider = 'mistral') {
     if (!message) return false
     if (message.role === 'assistant') {
@@ -1761,7 +1777,7 @@ export class VibeAcpRuntime {
     return true
   }
 
-  async #openSession(conv, modelId, effort, tools, keyRecord, signal) {
+  async #openSession(conv, modelId, modelEntry, effort, tools, keyRecord, signal) {
     if (!await this.residentSlots.acquire(this.host.admissionTimeoutMs ?? DEFAULT_ADMISSION_TIMEOUT_MS, signal)) {
       throw new AcpError('Mistral ACP resident session limit reached.', 'MAX_SESSIONS')
     }
@@ -1784,6 +1800,7 @@ export class VibeAcpRuntime {
         vibeHome,
         upstream: this.host.getUpstream(),
         modelId,
+        modelEntry,
         effort,
         serverName: tools.length > 0 ? serverName : '',
         sourceVibeHome: this.host.sourceVibeHome,
@@ -1796,7 +1813,7 @@ export class VibeAcpRuntime {
 
       rebalanceGlobalResidents(this.host.globalSoftLimit ?? DEFAULT_GLOBAL_ACP_RESIDENT_SOFT_LIMIT)
 
-      await runner.peer.request(
+      const initialized = await runner.peer.request(
         'initialize',
         {
           protocolVersion: 1,
@@ -1809,6 +1826,8 @@ export class VibeAcpRuntime {
         { signal, timeoutMs: 20_000 },
       )
 
+      runner.cumulativeResponse = /^3\.[01]\./.test(initialized?.agentInfo?.version ?? '')
+      conv.sessionUsage = { prompt: 0, output: 0, cached: 0 }
       const mcpWaiter = tools.length > 0 ? deferred() : undefined
       if (mcpWaiter) this.mcpListWaiters.set(tenantKey, mcpWaiter)
 
@@ -1924,7 +1943,8 @@ export class VibeAcpRuntime {
 
     runner.peer = new JsonRpcPeer(stdout, stdin, {
       onNotification: (method, params) => {
-        if (method === 'session/update' && conv.turn) {
+        if (method === 'session/update' && conv.runner === runner && conv.turn && !conv.turn.settled
+          && (!params?.sessionId || params.sessionId === conv.sessionId)) {
           conv.turn.onUpdate(params?.update)
         }
       },
@@ -1998,13 +2018,7 @@ export class VibeAcpRuntime {
       .then(
         (result) => {
           turn.settled = true
-          if (result?.usage) {
-            turn.recordUsageSnapshot({
-              prompt: result.usage.inputTokens,
-              output: result.usage.outputTokens,
-              cached: result.usage.cachedReadTokens,
-            })
-          }
+          if (result?.usage) turn.recordResponse(result.usage, runner.cumulativeResponse)
           turn.events.push({ kind: 'done', result: result ?? { stopReason: 'end_turn' } })
         },
         (error) => {
@@ -2170,21 +2184,16 @@ export class VibeAcpRuntime {
         : { type: 'reasoning-delta', index: open.index, text }
     }
     const emitStepUsage = function* (host, keyRecord, model) {
-      const delta = turn.consumeUsageDelta()
-      if (!delta) return
-      if (keyRecord) {
-        host.recordUsage(keyRecord, model, {
-          input: delta.totalInput,
-          output: delta.output,
-          cached: delta.cached,
-        })
-      }
+      const { input, output, cached, pressure } = turn.consumeUsageDelta()
+      if (keyRecord && (input || output)) host.recordUsage(keyRecord, model, { input, output, cached })
+      if (!pressure && !output && !input) return
+      const cacheReadTokens = Math.min(cached, pressure)
       yield {
         type: 'usage',
         usage: {
-          inputTokens: delta.uncachedInput,
-          outputTokens: delta.output,
-          ...(delta.totalInput > 0 || delta.cached > 0 ? { cacheReadTokens: delta.cached } : {}),
+          inputTokens: pressure - cacheReadTokens,
+          outputTokens: output,
+          ...(pressure > 0 ? { cacheReadTokens } : {}),
         },
       }
     }
