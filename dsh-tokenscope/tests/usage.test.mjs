@@ -139,6 +139,35 @@ test('anchor checks never consume the only slot on one-event pages', async t => 
   assert.equal(store.closes, store.opens)
 })
 
+test('a changed metered tail invalidates an otherwise identical anchor, while text changes do not', async () => {
+  using db = new Ledger(':memory:')
+  const store = fixture([message(0), message(1)])
+  const replay = () => indexSession(store, db, store.header.id)
+  await replay()
+  const version = db.version()
+  store.events[1].data.message.content = ['text is outside the index']
+  await replay()
+  assert.equal(db.version(), version)
+  store.events = [message(0, { ...usage, inputTokens: 25 }), message(1, { ...usage, inputTokens: 50 })]
+  await replay()
+  assert.equal(buildReport(db).totals.tokens, 265)
+  assert.equal(db.version(), version + 1)
+})
+
+test('invalid read lengths and timestamps never advance a checkpoint', async () => {
+  using db = new Ledger(':memory:')
+  const store = fixture()
+  await assert.rejects(indexSession(store, db, store.header.id, { pageSize: Number.MAX_SAFE_INTEGER }), /page size/)
+  assert.equal(store.opens, 0)
+  const [row] = foldPage(basic).rows
+  for (const time of [-1, 1.5, 1e20, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => db.commit({ id: 'bad', project: 'fixture', agent: 'main', next: 2,
+      state: {}, anchor: 'bad', rows: [{ ...row, time }] }), /row.time/)
+  }
+  assert.equal(db.getCursor('bad'), null)
+  assert.equal(db.version(), 0)
+})
+
 test('a corrupt replacement log cannot displace the last complete session', async t => {
   const db = new Ledger(':memory:')
   t.after(() => db.close())

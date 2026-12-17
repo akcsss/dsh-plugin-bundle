@@ -775,7 +775,8 @@ function normalizeRow(raw) {
   } = raw;
 
   assertNonNegativeSafeInteger('row.seq', seq);
-  assertFiniteNumber('row.time', time);
+  assertNonNegativeSafeInteger('row.time', time);
+  if (time > 8.64e15) throw new RangeError('row.time is outside the supported date range');
   assertString('row.provider', provider);
   assertString('row.model', model);
   if (!ROW_KINDS.has(kind)) {

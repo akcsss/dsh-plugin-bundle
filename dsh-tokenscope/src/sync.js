@@ -16,12 +16,21 @@ function dimensions(header) {
 // Across service restarts revisions are incomparable. Check the last indexed
 // position against the log before trusting a saved cursor, without saving text.
 function boundary(event, handle) {
-  return digest(JSON.stringify([handle.header.createdAt, handle.inheritedEventCount,
-    event?.seq, event?.type, event?.time, event?.data?.turn, event?.data?.step]))
+  const parts = [handle.header.createdAt, handle.inheritedEventCount,
+    event?.seq, event?.type, event?.time, event?.data?.turn, event?.data?.step]
+  // Keep existing non-metered anchors stable. For settlements include only
+  // the normalized usage and route, never message text or raw stream data.
+  if (event) {
+    const row = foldPage([event]).rows[0]
+    if (row) parts.push(row)
+  }
+  return digest(JSON.stringify(parts))
 }
 
 export async function indexSession(store, ledger, id, { signal, pageSize = 256, jsonl = false } = {}) {
-  if (!Number.isSafeInteger(pageSize) || pageSize <= 0) throw new RangeError('Invalid index page size')
+  if (!Number.isSafeInteger(pageSize) || pageSize <= 0 || pageSize === Number.MAX_SAFE_INTEGER) {
+    throw new RangeError('Invalid index page size')
+  }
   const handle = await store.open(id, 'read', { signal })
   try {
     const meta = dimensions(handle.header)
