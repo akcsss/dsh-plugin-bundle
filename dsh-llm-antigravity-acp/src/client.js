@@ -2747,8 +2747,11 @@ window.__ModuleLoader__.load({
             order: 1001,
             inject: (sessionId) => ({ store: scope.modelDirectories.directoryFor(sessionId).store, client, sessionId, settingsStore }),
           }, QuotaPill)), 'antigravity-acp: quota pill')
-          scope.effect(() => scope.slots.inject('conversation.input.model.parameters', () => scope.slots.register({
-            name: 'conversation.input.model.parameters',
+          // Prefer the dedicated row when present; DSH 0.3 exposes only the shared options list.
+          const parameters = 'conversation.input.model.parameters'
+          const menuSlot = scope.slots.spec?.(parameters) ? parameters : 'conversation.input.model.options'
+          scope.effect(() => scope.slots.inject(menuSlot, () => scope.slots.register({
+            name: menuSlot,
             id: 'antigravity-acp-parameters',
             order: 100,
             inject: (sessionId) => ({ directory: scope.modelDirectories.directoryFor(sessionId), client, sessionId, settingsStore }),

@@ -255,7 +255,7 @@ const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () => true, sessions, uiWorkspace, clipboard, onOpen } = {}) {
+function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () => true, sessions, uiWorkspace, clipboard, onOpen, parameterSlot = true } = {}) {
   const { React, mount } = createMiniReact()
   const listeners = new Map()
   const document = {
@@ -385,7 +385,12 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () 
   const service = { ...defaultService, ...(remoteService || {}) }
 
   const slots = {
-    inject(_slotName, registerFn) {
+    spec(name) {
+      if (!parameterSlot && name === 'conversation.input.model.parameters') return undefined
+      return { kind: 'list', scope: 'session' }
+    },
+    inject(name, registerFn) {
+      if (!this.spec(name)) return () => {}
       return registerFn()
     },
     register(meta, Component) {
@@ -934,11 +939,30 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   view.unmount()
 })
 
+test('DSH 0.3 exposes Context in the shared model options list', async () => {
+  const { service, patches } = recordingService()
+  const { registered, mount } = loadClientPlugin({ remoteService: service, parameterSlot: false })
+  assert.equal(registered.has('conversation.input.model.parameters'), false)
+  const slot = registered.get('conversation.input.model.options')
+  const view = mount(slot.Component, { ...slot.meta.inject('session-options'), locked: false })
+  await flush()
+  const rows = findAll(view.tree, node => node.tag === 'button' && node.props.role === 'menuitem')
+  assert.deepEqual(rows.map(textOf), ['上下文自动 (1M)'])
+  rows[0].props.onClick()
+  await flush()
+  const choices = findAll(view.tree, node => node.tag === 'button' && node.props.role === 'menuitemradio')
+  choices[2].props.onClick()
+  await flush()
+  assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }])
+  view.unmount()
+})
+
 test('composer parameter rows expose only Context for Antigravity', async () => {
   const { service, patches } = recordingService()
   const { registered, mount, store } = loadClientPlugin({ language: 'zh-CN', remoteService: service })
   const slot = registered.get('conversation.input.model.parameters')
   assert.ok(slot, 'the plugin registers the composer parameter slot')
+  assert.equal(registered.has('conversation.input.model.options'), false, 'avoid duplicate Context rows')
   const owner = { locked: false, dismiss() {}, reportFailure() {} }
   const view = mount(slot.Component, { ...slot.meta.inject('session-params'), ...owner })
   await flush()
