@@ -1,6 +1,6 @@
 {
   "name": "dsh-tokenscope",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Local, replayable usage analytics for DeepSeek Harness sessions and agents.",
   "author": "lili-luo",
   "license": "MIT",
@@ -20,7 +20,7 @@
     "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
-  "files": ["src/*.js", "tools/*.mjs", "locale/*.json", "cordis.patch.yml", "icon.svg", "README.md", "LICENSE", "THIRD_PARTY.md"],
+  "files": ["src/*.js", "tools/*.mjs", "tools/README.md", "locale/*.json", "cordis.patch.yml", "icon.svg", "README.md", "LICENSE", "THIRD_PARTY.md"],
   "engines": { "node": ">=24.22.3", "dsh": "^0.2.3-alpha.4" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

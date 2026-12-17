@@ -32,11 +32,12 @@ export async function indexSession(store, ledger, id, { signal, pageSize = 256, 
     const cursor = ledger.getCursor(meta.id)
     let expected = cursor?.next ?? 0
     let reset = false, buffered, position = 0
-    const read = async start => (await handle.read(start, jsonl ? undefined : pageSize, { signal })).events
+    const read = async (start, length = pageSize) => (await handle.read(start, jsonl ? undefined : length, { signal })).events
     if (cursor) {
       const checkTail = expected > prefix
       if (checkTail) {
-        buffered = await read(expected - 1)
+        // The anchor is not part of the next page, even when pageSize is 1.
+        buffered = await read(expected - 1, pageSize + 1)
         position = 1
       }
       const last = checkTail ? buffered[0] : null
@@ -45,7 +46,16 @@ export async function indexSession(store, ledger, id, { signal, pageSize = 256, 
     }
     let next = reset || !cursor ? prefix : expected
     let state = reset ? null : cursor?.state ?? null
-    let first = true
+    // A replaced log must validate in full before displacing a working index.
+    // Retain compact settlements only, never source events across page reads.
+    const replacement = reset ? new Map() : null
+    let first = true, anchor
+    function commit(rows) {
+      if (!ledger.commit({ ...meta, next, state, rows, anchor, expected, reset })) {
+        throw new Error('Another indexer advanced this cursor')
+      }
+      expected = next
+    }
     for (;;) {
       signal?.throwIfAborted()
       buffered ??= await read(next)
@@ -58,19 +68,20 @@ export async function indexSession(store, ledger, id, { signal, pageSize = 256, 
       }
       const page = foldPage(events, state, prefix)
       next += events.length
-      const ok = ledger.commit({ ...meta, next, state: page.state, rows: page.rows,
-        anchor: boundary(events.at(-1), handle), expected, reset })
-      if (!ok) throw new Error('Another indexer advanced this cursor')
+      state = page.state
+      anchor = boundary(events.at(-1), handle)
+      if (replacement) {
+        for (const row of page.rows) replacement.set(row.seq, row)
+      } else commit(page.rows)
       if (position >= buffered.length) {
-        if (jsonl || buffered.length < pageSize) break
+        if (jsonl || events.length < pageSize) break
         buffered = undefined
         position = 0
       }
-      expected = next
-      state = page.state
-      first = reset = false
+      first = false
       await yieldToHost()
     }
+    if (replacement) commit(replacement.values())
   } finally {
     await handle.close()
   }

@@ -9,7 +9,7 @@ import { Ledger } from '../src/ledger.js'
 import { indexSession, createIndexer, sessionKey } from '../src/sync.js'
 import { buildReport, createReader, family, parseRange } from '../src/report.js'
 import { dataDirectory, reportRoute } from '../src/index.js'
-import { planHistory } from '../tools/reconcile.mjs'
+import { applyHistory, planHistory } from '../tools/reconcile.mjs'
 
 const time = Date.parse('2026-04-09T12:00:00')
 const usage = { inputTokens: 5, cacheReadTokens: 78, cacheWriteTokens: 7, outputTokens: 10, reasoningTokens: 4 }
@@ -124,6 +124,42 @@ test('skip inherited prefix, restart from checkpoint, repair a truncated tail, r
   db.close()
 })
 
+test('anchor checks never consume the only slot on one-event pages', async t => {
+  const db = new Ledger(':memory:')
+  t.after(() => db.close())
+  const store = fixture([...basic])
+  const replay = () => indexSession(store, db, store.header.id, { pageSize: 1 })
+  await replay()
+  store.events.push(message(2), message(3))
+  await replay()
+  assert.deepEqual([...db.rows()].map(r => r.seq), [1, 2, 3])
+  const version = db.version()
+  await replay()
+  assert.equal(db.version(), version)
+  assert.equal(store.closes, store.opens)
+})
+
+test('a corrupt replacement log cannot displace the last complete session', async t => {
+  const db = new Ledger(':memory:')
+  t.after(() => db.close())
+  const store = fixture([...basic, message(2), message(3)])
+  const replay = () => indexSession(store, db, store.header.id, { pageSize: 2 })
+  await replay()
+  const saved = db.getCursor(sessionKey(store.header.id))
+  const revision = db.version()
+  store.events = [event(0, 'turn/start'), message(1), message(4)]
+  await assert.rejects(replay(), /contiguous/)
+  assert.equal(db.version(), revision)
+  assert.deepEqual(db.getCursor(sessionKey(store.header.id)), saved)
+  assert.equal(buildReport(db).totals.tokens, 300)
+  store.events = [basic[0], event(1, 'assistant/attempt', { stream: stream(usage) }), message(2)]
+  await replay()
+  assert.equal(db.version(), revision + 1)
+  assert.deepEqual([...db.rows()].map(r => [r.seq, r.kind]), [[1, 'message']])
+  assert.equal(buildReport(db).totals.tokens, 100)
+  assert.equal(store.opens, store.closes)
+})
+
 test('gap leaves previous checkpoint intact, reader always closes', async () => {
   const db = new Ledger(':memory:')
   const store = fixture([...basic, message(3)])
@@ -235,6 +271,75 @@ test('history replacements are not additions; overlapping and returning sessions
   assert.equal(buildReport(db).totals.tokens, 200)
   assert.equal(buildReport(db).importedCalls, 0)
   db.close()
+})
+
+function archived(id, { day = '2026-04-09', model = 'history-model', input = 90, output = 10, total } = {}) {
+  const data = { input, output, cacheHit: 60, calls: 1 }
+  return { id, fold: { total: total ?? data, byDayModels: { [day]: { [model]: data } } } }
+}
+
+test('reconciliation counts exact prefixes, separate attempts and native-only sessions', async t => {
+  const db = new Ledger(':memory:')
+  t.after(() => db.close())
+  const store = fixture([message(0), event(1, 'assistant/attempt', { stream: stream(usage) }),
+    event(2, 'llm/retry-started'), message(3)])
+  await indexSession(store, db, store.header.id)
+  store.header.id = 'new-session'
+  await indexSession(store, db, store.header.id)
+  const preview = session => planHistory({ version: 1, sessions: [session] }, undefined, db).summary
+  const report = preview(archived('test-session'))
+  assert.equal(report.onlyNativeTokens, 300)
+  assert.equal(report.attemptDifference, 100)
+  assert.equal(report.appendedTokens, 100)
+  assert.equal(report.residualDifference, 0)
+  assert.equal(report.nativeTokens, report.oldTokens + report.onlyNativeTokens + report.attemptDifference + report.appendedTokens)
+  const different = preview(archived('test-session', { input: 80, output: 20 }))
+  assert.equal(different.appendedTokens, 0)
+  assert.equal(different.residualDifference, 100)
+  assert.equal(different.residualSessions, 1)
+})
+
+test('reimport identifies exact matches and rejects changed or moved buckets before opening a writer', t => {
+  const path = file(t)
+  using db = new Ledger(path)
+  const preview = (...sessions) => db.snapshot(() => planHistory({ version: 1, sessions }, undefined, db))
+  const first = preview(archived('old'))
+  assert.equal(first.summary.pendingTokens, 100)
+  assert.equal(applyHistory(first, () => new Ledger(path)), 1)
+  const revision = db.version()
+  const same = preview(archived('old'))
+  const never = () => assert.fail('unexpected write connection')
+  assert.equal(same.summary.matchedRows, 1)
+  assert.equal(same.summary.matchedTokens, 100)
+  assert.equal(same.summary.pendingRows, 0)
+  assert.equal(applyHistory(same, never), 0)
+  assert.equal(preview(archived('other')).summary.retainedTokens, 100)
+  for (const edit of [{ day: '2026-04-10' }, { model: 'renamed' }, { input: 99 }]) {
+    const changed = preview(archived('old', edit), archived('another'))
+    assert.equal(changed.summary.conflictingRows, 1)
+    assert.throws(() => applyHistory(changed, never), /Unreconciled/)
+  }
+  const mismatch = preview(archived('bad', { total: { calls: 1, input: 80, output: 20 } }))
+  assert.equal(mismatch.summary.unresolvedSessions, 1)
+  assert.throws(() => applyHistory(mismatch, never), /Unreconciled/)
+  const ambiguous = archived('ambiguous')
+  const models = ambiguous.fold.byDayModels['2026-04-09']
+  models[' history-model'] = { ...models['history-model'] }
+  ambiguous.fold.total = { input: 180, output: 20, calls: 2 }
+  assert.throws(() => preview(ambiguous), /Duplicate normalized/)
+  assert.equal(db.version(), revision)
+  assert.equal(buildReport(db).totals.tokens, 100)
+})
+
+test('a stale import plan rolls back inside the write transaction', async t => {
+  const path = file(t)
+  using db = new Ledger(path)
+  const plan = db.snapshot(() => planHistory({ version: 1, sessions: [archived('old')] }, undefined, db))
+  await indexSession(fixture(), db, 'test-session')
+  const revision = db.version()
+  assert.throws(() => applyHistory(plan, () => new Ledger(path)), /changed after preview/)
+  assert.equal(db.version(), revision)
+  assert.equal([...db.history()].length, 0)
 })
 
 test('a foreign database cannot be adopted as an index', t => {

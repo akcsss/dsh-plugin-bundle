@@ -33,35 +33,62 @@ export function planHistory(source, changes, ledger) {
     if (changes?.baseTime !== count(source.updatedAt)) throw new Error('Mismatched changes checkpoint')
     for (const [key, value] of checkedRows(changes)) sessions.set(key, value)
   }
-  const native = new Map(Array.from(ledger.sessions(), row => [row.id, 0]))
-  const attempts = new Map()
+  const native = new Map()
+  for (const { id } of ledger.sessions()) {
+    native.set(id, { tokens: 0, attempts: 0, calls: 0, input: 0, output: 0 })
+  }
+  for (const [rawId, fold] of sessions) {
+    const tally = native.get(sessionKey(rawId))
+    if (tally) tally.limit = count(fold.total.calls)
+  }
+  // Compare against the first N reported calls, not the file timestamp: the
+  // old writer could checkpoint different sessions at different positions.
   for (const row of ledger.rows()) {
-    native.set(row.id, count(native.get(row.id) + row.total))
-    if (row.kind === 'attempt') attempts.set(row.id, (attempts.get(row.id) ?? 0) + row.total)
+    const tally = native.get(row.id)
+    tally.tokens = count(tally.tokens + row.total)
+    if (row.kind === 'attempt') tally.attempts += row.total
+    else if (!row.missing && tally.calls < tally.limit) {
+      tally.calls++
+      tally.input += row.total - row.output
+      tally.output += row.output
+    }
   }
   const candidates = [], differences = []
-  const summary = { oldTokens: 0, nativeTokens: 0, overlap: 0, onlyNative: 0, onlyHistory: 0,
-    candidateTokens: 0, attemptDifference: 0, residualDifference: 0, unresolvedSessions: 0, unresolvedTokens: 0 }
-  for (const tokens of native.values()) summary.nativeTokens = count(summary.nativeTokens + tokens)
+  const summary = { oldTokens: 0, nativeTokens: 0, overlap: 0, onlyNative: 0, onlyHistory: 0, onlyNativeTokens: 0,
+    candidateTokens: 0, attemptDifference: 0, appendedTokens: 0, residualDifference: 0, residualSessions: 0,
+    unresolvedSessions: 0, unresolvedTokens: 0, matchedRows: 0, matchedTokens: 0,
+    pendingRows: 0, pendingTokens: 0, conflictingRows: 0, retainedTokens: 0 }
+  for (const tally of native.values()) {
+    summary.nativeTokens = count(summary.nativeTokens + tally.tokens)
+    if (tally.limit === undefined) summary.onlyNativeTokens += tally.tokens
+  }
+  const byKey = new Map()
+  const historyKey = row => JSON.stringify([row.id, row.day, row.model])
+  const checkedIds = new Set()
   for (const [rawId, fold] of sessions) {
     const id = sessionKey(rawId)
     const expected = count(count(fold.total.input) + count(fold.total.output))
     summary.oldTokens = count(summary.oldTokens + expected)
     if (native.has(id)) {
       summary.overlap++
-      const observed = native.get(id)
+      const tally = native.get(id)
+      const observed = tally.tokens
       if (observed !== expected) {
-        const attemptTokens = attempts.get(id) ?? 0
-        const residual = observed - expected - attemptTokens
+        const attemptTokens = tally.attempts
+        const exact = tally.calls === tally.limit && tally.input === fold.total.input && tally.output === fold.total.output
+        const appended = exact ? observed - expected - attemptTokens : 0
+        const residual = observed - expected - attemptTokens - appended
         summary.attemptDifference += attemptTokens
+        summary.appendedTokens += appended
         summary.residualDifference += residual
-        differences.push({ session: id.slice(0, 12), expected, observed, attemptTokens, residual })
+        if (residual !== 0) summary.residualSessions++
+        differences.push({ session: id.slice(0, 12), expected, observed, attemptTokens, appended, residual })
       }
       continue
     }
     summary.onlyHistory++
     const batch = []
-    let sum = 0, calls = 0
+    let sum = 0, calls = 0, outputs = 0
     for (const [day, models] of Object.entries(fold.byDayModels ?? {})) {
       if (!validDay(day)) throw new Error('Invalid history date')
       for (const [key, data] of Object.entries(models)) {
@@ -77,19 +104,48 @@ export function planHistory(source, changes, ledger) {
         if (!n) throw new Error('History usage without calls')
         batch.push({ id, day, model, calls: n, uncached, read, write, output, reasoning, total })
         sum = count(sum + total)
+        outputs = count(outputs + output)
         calls = count(calls + n)
       }
     }
-    if (sum !== expected || calls !== count(fold.total.calls)) {
+    if (sum !== expected || outputs !== fold.total.output || calls !== count(fold.total.calls)) {
       summary.unresolvedSessions++
       summary.unresolvedTokens += expected
       continue
     }
     summary.candidateTokens = count(summary.candidateTokens + sum)
-    for (const row of batch) candidates.push(row)
+    checkedIds.add(id)
+    for (const row of batch) {
+      const key = historyKey(row)
+      if (byKey.has(key)) throw new Error('Duplicate normalized day/model in history')
+      byKey.set(key, row)
+      candidates.push(row)
+    }
   }
+  // A moved bucket (renamed model or corrected date) is not a fresh charge.
+  // Reject replacements instead of silently retaining both versions.
+  for (const saved of ledger.history()) {
+    const key = historyKey(saved)
+    const row = byKey.get(key)
+    if (!checkedIds.has(saved.id)) summary.retainedTokens = count(summary.retainedTokens + saved.total)
+    else if (row && Object.keys(row).every(k => row[k] === saved[k])) {
+      summary.matchedRows++
+      summary.matchedTokens += row.total
+    } else summary.conflictingRows++
+    byKey.delete(key)
+  }
+  summary.pendingRows = byKey.size
+  for (const row of byKey.values()) summary.pendingTokens += row.total
   summary.onlyNative = native.size - summary.overlap
-  return { candidates, summary, differences }
+  return { candidates, summary, differences, revision: ledger.version() }
+}
+
+export function applyHistory({ candidates, summary, revision }, openWriter) {
+  if (summary.unresolvedSessions || summary.conflictingRows) throw new Error('Unreconciled history: nothing imported')
+  if (!summary.pendingRows) return 0
+  const writer = openWriter()
+  try { return writer.importHistory(candidates, { expectedRevision: revision }) }
+  finally { writer.close() }
 }
 
 function readDocument(file) {
@@ -110,14 +166,10 @@ function main(args) {
   const reader = new Ledger(values.db, { readOnly: true })
   let plan
   try { plan = reader.snapshot(() => planHistory(source, changes, reader)) } finally { reader.close() }
-  const { candidates, summary, differences } = plan
+  const { summary, differences } = plan
   console.log(JSON.stringify({ mode: values.apply ? 'apply' : 'preview', ...summary,
     changedSessions: differences.length, firstDifferences: differences.slice(0, 20) }, null, 2))
-  if (values.apply) {
-    if (summary.unresolvedSessions) throw new Error('Unreconciled history: nothing imported')
-    const writer = new Ledger(values.db)
-    try { console.log(JSON.stringify({ inserted: writer.importHistory(candidates) })) } finally { writer.close() }
-  }
+  if (values.apply) console.log(JSON.stringify({ inserted: applyHistory(plan, () => new Ledger(values.db)) }))
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

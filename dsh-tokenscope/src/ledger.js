@@ -278,7 +278,9 @@ export class Ledger {
             }
           }
         }
-        rowsToUpsert.push(...pageRows.values());
+        if (rowsChanged) {
+          for (const row of pageRows.values()) rowsToUpsert.push(row);
+        }
       } else {
         for (const incoming of pageRows.values()) {
           const existingRow = this.#getRow.get(id, incoming.seq);
@@ -339,9 +341,10 @@ export class Ledger {
    * Existing equal rows are skipped; any differing existing row throws and
    * rolls back the entire import. Returns the number of rows inserted.
    * @param {Iterable<HistoryRow>} rows
+   * @param {{expectedRevision?: number}} [options] Refuse a stale reconciliation plan.
    * @returns {number}
    */
-  importHistory(rows) {
+  importHistory(rows, { expectedRevision } = {}) {
     this.#assertOpen();
     this.#assertWritable();
     if (rows === null || rows === undefined || typeof rows === 'string' || typeof rows[Symbol.iterator] !== 'function') {
@@ -360,6 +363,9 @@ export class Ledger {
     try {
       db.exec('BEGIN IMMEDIATE');
       inTx = true;
+      if (expectedRevision !== undefined && expectedRevision !== this.version()) {
+        throw new Error('Ledger changed after preview; run reconciliation again');
+      }
       let added = 0;
       for (const row of normalized) {
         const existing = this.#getHistoryRow.get(row.id, row.day, row.model);

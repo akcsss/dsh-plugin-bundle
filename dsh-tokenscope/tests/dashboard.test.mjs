@@ -80,7 +80,7 @@ test('worker pending requests and cached responses are isolated by both filters'
   const dir = mkdtempSync(join(tmpdir(), 'tokenscope-reader-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const file = join(dir, 'test.sqlite')
-  setup(t, file)
+  setup(t, file).close()
   const reader = createReader(file)
   try {
     const ranges = [{ model: 'demo' }, { model: 'second' }, { model: 'demo', provider: 'two' }, {}]
