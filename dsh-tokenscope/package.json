@@ -1,6 +1,6 @@
 {
   "name": "dsh-tokenscope",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local, replayable usage analytics for DeepSeek Harness sessions and agents.",
   "author": "lili-luo",
   "license": "MIT",

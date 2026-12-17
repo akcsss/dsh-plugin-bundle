@@ -2,8 +2,8 @@
 
 The sidebar and action glyphs in `src/client.js` use path data from
 [Lucide](https://github.com/lucide-icons/lucide) (`chart-no-axes-column`,
-`refresh-cw`, `download`, `x`), combined into single SVG paths. `download` and
-`x` are derived from Feather. [Upstream notices](https://github.com/lucide-icons/lucide/blob/main/LICENSE):
+`chart-area`, `arrow-down`, `refresh-cw`, `download`, `x`), combined into single SVG paths.
+`arrow-down`, `download` and `x` are derived from Feather. [Upstream notices](https://github.com/lucide-icons/lucide/blob/main/LICENSE):
 
 ## ISC License
 

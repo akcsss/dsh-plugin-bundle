@@ -16,14 +16,26 @@ export function validDay(day) {
 export function parseRange(params) {
   const range = {}
   for (const [key, value] of params) {
-    if (!['from', 'to', 'day'].includes(key) || Object.hasOwn(range, key) || !validDay(value)) {
-      throw new RangeError('Expected one ISO calendar day per field')
-    }
+    if (Object.hasOwn(range, key)) throw new RangeError('Duplicate field')
+    if (key === 'model' || key === 'provider') {
+      if (!/^[a-z\d][a-z\d ._:/@+\-\[\]=,#]{0,127}$/i.test(value)) throw new RangeError('Invalid dimension')
+    } else if (!['from', 'to', 'day'].includes(key) || !validDay(value)) throw new RangeError('Invalid date')
     range[key] = value
   }
   const { from = '', to = '9999', day } = range
   if (from > to || (day && (day < from || day > to))) throw new RangeError('Inconsistent reporting interval')
   return range
+}
+
+// Subtract calendar days, not elapsed hours. A local day can span a DST change.
+function previousPeriod(from, to) {
+  if (!from || !to) return null
+  const length = (Date.parse(to) - Date.parse(from)) / 86_400_000 + 1
+  const date = new Date(`${from}T00:00:00`)
+  date.setDate(date.getDate() - 1)
+  const last = dayOf(date)
+  date.setDate(date.getDate() - length + 1)
+  return { from: dayOf(date), to: last, start: date.getTime(), length, recorded: new Set(), totals: empty() }
 }
 
 function empty() {
@@ -81,51 +93,82 @@ export function family(name, imported = false) {
   return base
 }
 
-export function buildReport(ledger, { from, to, day } = {}, now = Date.now()) {
+function breakdown() {
+  return { models: new Map(), providers: new Map(), projects: new Map(), sessions: new Map(),
+    agents: new Map(), kinds: new Map() }
+}
+
+function collect(tables, row, model) {
+  group(tables.models, model, row)
+  group(tables.providers, row.provider, row)
+  group(tables.projects, row.project, row)
+  group(tables.sessions, row.id.slice(0, 12), row)
+  group(tables.agents, row.agent, row)
+  group(tables.kinds, row.kind, row)
+}
+
+function rankings(tables) {
+  const result = { sessionsTotal: tables.sessions.size }
+  for (const [name, table] of Object.entries(tables)) {
+    const rows = rank(table)
+    result[name] = name === 'sessions' ? rows.slice(0, 100) : rows
+  }
+  return result
+}
+
+export function buildReport(ledger, range = {}, now = Date.now()) {
+  const { from, to, day } = range
   const start = from ? Date.parse(`${from}T00:00:00`) : 0
+  const prior = previousPeriod(from, to)
   let end = Number.MAX_SAFE_INTEGER
   if (to) {
     const midnight = new Date(`${to}T00:00:00`)
     end = midnight.setDate(midnight.getDate() + 1)
   }
   const totals = empty()
-  const tables = { models: new Map(), providers: new Map(), projects: new Map(), sessions: new Map(),
-    agents: new Map(), kinds: new Map() }
-  const days = new Map(), detailModels = new Map(), detailTotals = empty()
+  const tables = breakdown(), detailTables = breakdown(), detailTotals = empty()
+  const days = new Map(), hours = new Map()
+  const single = !!from && from === to
   let importedCalls = 0
   function add(row, stamp) {
+    if (range.provider && row.provider !== range.provider) return
     const model = family(row.model, row.kind === 'imported')
+    if (range.model && model !== range.model) return
+    if (from && stamp < from) {
+      if (prior && stamp >= prior.from) {
+        if (!row.missing) prior.recorded.add(stamp)
+        record(prior.totals, row)
+      }
+      return
+    }
     record(totals, row)
     group(days, stamp, row)
-    group(tables.models, model, row)
-    group(tables.providers, row.provider, row)
-    group(tables.projects, row.project, row)
-    group(tables.sessions, row.id.slice(0, 12), row)
-    group(tables.agents, row.agent, row)
-    group(tables.kinds, row.kind, row)
+    collect(tables, row, model)
+    if (row.kind === 'imported') importedCalls += row.calls
+    else if (single) group(hours, String(new Date(row.time).getHours()).padStart(2, '0') + ':00', row)
     if (day === stamp) {
       record(detailTotals, row)
-      group(detailModels, model, row)
+      collect(detailTables, row, model)
     }
   }
-  for (const row of ledger.rows(start, end)) add(row, dayOf(row.time))
+  for (const row of ledger.rows(prior?.start ?? start, end)) add(row, dayOf(row.time))
   for (const row of ledger.history()) {
-    if ((from && row.day < from) || (to && row.day > to)) continue
+    if ((from && row.day < (prior?.from ?? from)) || (to && row.day > to)) continue
     add({ ...row, agent: 'imported', kind: 'imported', project: 'imported', provider: 'imported' }, row.day)
-    importedCalls += row.calls
   }
-  const report = {
+  const chronological = table => Array.from(table.values(), finish).sort((a, b) => a.key.localeCompare(b.key))
+  return {
     zone: Intl.DateTimeFormat().resolvedOptions().timeZone, today: dayOf(now), updatedAt: now,
     from: from ?? null, to: to ?? null,
-    totals: finish(totals), importedCalls, sessionsTotal: tables.sessions.size,
-    days: Array.from(days.values(), finish).sort((a, b) => a.key.localeCompare(b.key)),
-    detail: day ? { day, totals: finish(detailTotals), models: rank(detailModels) } : null,
+    filters: { model: range.model ?? null, provider: range.provider ?? null },
+    totals: finish(totals), importedCalls, ...rankings(tables), days: chronological(days),
+    hours: single && !importedCalls ? chronological(hours) : null,
+    // Never assign a synthetic timestamp to a daily import.
+    timedHours: single && importedCalls > 0 && totals.calls > importedCalls ? chronological(hours) : null,
+    previous: prior && prior.totals.calls ? { from: prior.from, to: prior.to, totals: finish(prior.totals),
+      recordedDays: prior.recorded.size, length: prior.length } : null,
+    detail: day ? { day, totals: finish(detailTotals), ...rankings(detailTables) } : null,
   }
-  for (const [name, table] of Object.entries(tables)) {
-    report[name] = rank(table)
-    if (name === 'sessions') report[name] = report[name].slice(0, 100)
-  }
-  return report
 }
 
 // One read-only thread and a bounded cache. A range change never replays the
@@ -180,7 +223,7 @@ export function createReader(path) {
   return {
     async query(range) {
       if (closed) throw new Error('Closed reader')
-      const key = JSON.stringify([range.from, range.to, range.day])
+      const key = JSON.stringify([range.from, range.to, range.day, range.model, range.provider])
       if (requests.has(key)) return requests.get(key).promise
       if (requests.size >= 12) throw new Error('Busy reader')
       thread ??= start()
