@@ -369,14 +369,14 @@
       "versions": [
         {
           "version": "1.1.1",
-          "publishTimestamp": 1797525429,
+          "publishTimestamp": 1797525663,
           "engines": {
             "dsh": "^0.2.3-alpha.4"
           },
           "source": {
             "type": "git",
             "url": "https://github.com/lili-luo/dsh-plugin-bundle",
-            "commit": "14d7d3d16cacfe2021b020616af7be324fe3ed82",
+            "commit": "e574777686b6eef3247909791f7680c10a7b38a9",
             "path": "dsh-tokenscope"
           }
         },
