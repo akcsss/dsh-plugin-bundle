@@ -83,6 +83,46 @@ test('stream settlement is replaced across pages, retry and summary stay separat
   }
 })
 
+test('successive attempts share one settlement across pages until the matching retry', async () => {
+  const sample = n => ({ inputTokens: n, outputTokens: 2 })
+  const attempt = (seq, n) => event(seq, 'assistant/attempt', { stream: n == null ? [] : stream(sample(n)) })
+  const events = [attempt(0, 10), attempt(1, 17), attempt(2), message(3, sample(17))]
+  assert.deepEqual(foldPage(events).rows.map(r => [r.seq, r.kind, r.total]), [[0, 'message', 19]])
+  events.push(attempt(4, 10), event(5, 'llm/retry-started', { step: 2 }), attempt(6, 17),
+    event(7, 'llm/retry-started'), message(8, sample(10)))
+  for (const pageSize of [1, 2, 3, 8]) {
+    using db = new Ledger(':memory:')
+    const store = fixture(events)
+    await indexSession(store, db, store.header.id, { pageSize })
+    assert.deepEqual([...db.rows()].map(r => [r.seq, r.kind, r.total]),
+      [[0, 'message', 19], [4, 'attempt', 19], [8, 'message', 12]])
+  }
+})
+
+test('only v1 cursors with attempts need a one-time replay, even with a matching tail', async () => {
+  using db = new Ledger(':memory:')
+  const store = fixture([event(0, 'assistant/attempt', { stream: stream(usage) }),
+    message(1), event(2, 'turn/end')])
+  const id = sessionKey(store.header.id)
+  const replay = () => indexSession(store, db, store.header.id)
+  await replay()
+  const cursor = db.getCursor(id)
+  const legacy = { id, project: 'test', agent: 'subagent', ...cursor, expected: cursor.next,
+    state: { ...cursor.state, v: 1 }, reset: true }
+  const [row] = db.rows()
+  db.commit({ ...legacy, rows: [{ ...row, kind: 'attempt' }, { ...row, seq: 1 }] })
+  assert.equal(buildReport(db).totals.tokens, 200)
+  await replay()
+  assert.equal(buildReport(db).totals.tokens, 100)
+  assert.equal(db.getCursor(id).state.v, 2)
+  db.commit({ ...legacy, rows: [row] })
+  const version = db.version()
+  store.reads.length = 0
+  await replay()
+  assert.equal(db.version(), version)
+  assert.deepEqual(store.reads.map(([start]) => start), [2])
+})
+
 test('invalid usage and unknown routes do not abort indexing or fabricate zero cache reads', async () => {
   const store = fixture([event(0, 'assistant/attempt', { stream: [] }), event(1, 'llm/retry-started'),
     event(2, 'assistant/message', { usage: { inputTokens: 20, outputTokens: 5, totalTokens: 99 },

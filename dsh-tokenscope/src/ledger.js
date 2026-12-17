@@ -112,6 +112,7 @@ export class Ledger {
   #closed = false;
   #readOnly = false;
   #getSession;
+  #hasAttempts;
   #getRevision;
   #bumpRevision;
   #insertSession;
@@ -186,6 +187,11 @@ export class Ledger {
       state: JSON.parse(row.state),
       anchor: row.anchor,
     };
+  }
+
+  hasAttempts(id) {
+    this.#assertOpen();
+    return !!this.#hasAttempts.get(id);
   }
 
   /**
@@ -666,6 +672,7 @@ export class Ledger {
     this.#getSession = db.prepare(
       'SELECT project, agent, next, state, anchor FROM sessions WHERE id = ?',
     );
+    this.#hasAttempts = db.prepare(`SELECT 1 FROM "rows" WHERE id = ? AND kind = 'attempt' LIMIT 1`);
     this.#getRevision = db.prepare("SELECT value FROM meta WHERE key = 'revision'");
     this.#bumpRevision = db.prepare("UPDATE meta SET value = value + 1 WHERE key = 'revision'");
     this.#insertSession = db.prepare(

@@ -14,9 +14,9 @@
  *                          llm/retry-started, session/end-seed
  *
  * Rows are keyed by the first settlement seq of a request. If the same
- * request (same turn+step, no retry-started or new step boundary) later
- * settles as `assistant/message` over an earlier `assistant/attempt`, the
- * message row replaces the attempt row and keeps that first seq, even across
+ * request (same turn+step, no retry-started or new step boundary) reports a
+ * newer attempt or final message, the latest sample replaces the provisional
+ * row and keeps the first seq, even across
  * pages. A missing sample never replaces an already accurate sample.
  *
  * `foldPage` returns only the rows created or updated by THIS call, already
@@ -26,7 +26,7 @@
  * No message content, addresses, credentials, or raw event payloads are kept.
  */
 
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
 const MAX_ROUTE_LENGTH = 128;
 const ROUTE_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+\-\[\]=,#]{0,127}$/;
 const ROUTE_BANNED_PARTS = [
@@ -192,7 +192,7 @@ function emptyState() {
 /** Strict whitelist rebuild of a previous JSON state; malformed input -> fresh state. */
 function restoreState(previous) {
   const state = emptyState();
-  if (!isRecord(previous) || previous.v !== STATE_VERSION) return state;
+  if (!isRecord(previous) || (previous.v !== STATE_VERSION && previous.v !== 1)) return state;
 
   const lastSeq = previous.lastSeq;
   if (typeof lastSeq === 'number' && Number.isSafeInteger(lastSeq) && lastSeq >= -1) {
@@ -265,15 +265,16 @@ function handleSettlement(event, seq, type, data, state, rows, rowIndex) {
   const usage = extractUsage(data, true);
   const row = makeRow(seq, time, route.provider, route.model, kind, usage);
 
-  // Same request attempt -> message: reuse the first settlement seq.
-  if (isMessage && state.group !== null
+  // Only an explicit retry starts a new charge within a pending step.
+  if (state.group !== null && turn !== null && step !== null
     && state.group.turn === turn && state.group.step === step) {
     const group = state.group;
-    state.group = null;
+    if (isMessage) state.group = null;
     if (group.missing === 0 && row.missing === 1) {
       // A missing report must not replace an already accurate sample.
       return;
     }
+    group.missing = row.missing;
     upsertRow(rows, rowIndex, { ...row, seq: group.seq });
     return;
   }
@@ -304,9 +305,14 @@ function processEvent(event, seq, state, rows, rowIndex) {
     case 'step/start':
     case 'step/end':
     case 'turn/start':
-    case 'turn/end':
-    case 'llm/retry-started': {
+    case 'turn/end': {
       state.group = null;
+      return;
+    }
+    case 'llm/retry-started': {
+      if (state.group && data && state.group.turn === data.turn && state.group.step === data.step) {
+        state.group = null;
+      }
       return;
     }
     case 'session/end-seed': {
