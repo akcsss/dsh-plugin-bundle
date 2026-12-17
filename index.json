@@ -83,6 +83,19 @@
       },
       "versions": [
         {
+          "version": "0.4.1",
+          "publishTimestamp": 1797480688,
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "d6fc47453cfe03078b777490ce3c4384e6a08f24",
+            "path": "dsh-llm-antigravity-acp"
+          }
+        },
+        {
           "version": "0.4.0",
           "publishTimestamp": 1797007661,
           "engines": {
@@ -134,6 +147,19 @@
       },
       "versions": [
         {
+          "version": "0.3.1",
+          "publishTimestamp": 1797480688,
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "d6fc47453cfe03078b777490ce3c4384e6a08f24",
+            "path": "dsh-llm-devin-acp"
+          }
+        },
+        {
           "version": "0.3.0",
           "publishTimestamp": 1796716135,
           "engines": {
@@ -180,6 +206,19 @@
         ]
       },
       "versions": [
+        {
+          "version": "0.2.1",
+          "publishTimestamp": 1797480688,
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "d6fc47453cfe03078b777490ce3c4384e6a08f24",
+            "path": "dsh-llm-dumate"
+          }
+        },
         {
           "version": "0.2.0",
           "publishTimestamp": 1796916109,
@@ -230,6 +269,19 @@
         ]
       },
       "versions": [
+        {
+          "version": "0.5.3",
+          "publishTimestamp": 1797480688,
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "d6fc47453cfe03078b777490ce3c4384e6a08f24",
+            "path": "dsh-mistral-pool"
+          }
+        },
         {
           "version": "0.5.2",
           "publishTimestamp": 1797255623,
