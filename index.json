@@ -5,11 +5,17 @@
     "zh": "DSH 插件合集（lili-luo）"
   },
   "description": {
-    "en": "Community DeepSeek Harness model provider bundles with multi-account pools, quota tracking, and native ACP integration.",
-    "zh": "DeepSeek Harness 社区模型接入插件合集，提供多账号池、额度监控与原生 ACP 集成。"
+    "en": "DeepSeek Harness community plugins for local usage analytics, model providers, account pools and native ACP integration.",
+    "zh": "DeepSeek Harness 社区插件合集，提供本地用量分析、模型接入、多账号池与原生 ACP 集成。"
   },
   "metadata": {
     "categories": {
+      "analytics": {
+        "title": {
+          "en": "Usage analytics",
+          "zh": "用量分析"
+        }
+      },
       "llm-provider": {
         "title": {
           "en": "Model providers",
@@ -18,6 +24,12 @@
       }
     },
     "labels": {
+      "offline": {
+        "title": {
+          "en": "Local only",
+          "zh": "本地运行"
+        }
+      },
       "acp": {
         "title": {
           "en": "ACP",
@@ -319,6 +331,53 @@
             "url": "https://github.com/lili-luo/dsh-plugin-bundle",
             "commit": "8f3013a8ae27cae16b8695f8ce0d90e03a91a30f",
             "path": "dsh-mistral-pool"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dsh-tokenscope",
+      "title": {
+        "en": "TokenScope usage insights",
+        "zh": "TokenScope 用量洞察"
+      },
+      "description": {
+        "en": "Explore token usage by date, model, provider, workspace, session and agent. Builds a local incremental index without API keys or a billing plugin.",
+        "zh": "按日期、模型、供应商、工作区、会话和智能体查看 DSH 上报的用量。仅在本机建立增量索引，无需密钥或额外计费插件。"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzNiIgaGVpZ2h0PSIzNiIgdmlld0JveD0iMCAwIDM2IDM2IiBmaWxsPSJub25lIj4KICA8ZyBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS13aWR0aD0iMyI+CiAgICA8cGF0aCBkPSJtMjMgMjMgNiA2IiBzdHJva2U9IiMxMzdDODAiIHN0cm9rZS13aWR0aD0iNCIvPgogICAgPGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMTAuNSIgc3Ryb2tlPSIjMjQ3NUNGIi8+CiAgICA8cGF0aCBkPSJNMTEuNSAxOHYxTTE2IDEzdjZNMjAuNSAxMC44VjE5IiBzdHJva2U9IiMxNTk5ODYiLz4KICA8L2c+Cjwvc3ZnPgo=",
+      "author": "lili-luo",
+      "homepage": "https://github.com/lili-luo/dsh-plugin-bundle/tree/main/dsh-tokenscope#readme",
+      "repository": {
+        "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+        "directory": "dsh-tokenscope"
+      },
+      "metadata": {
+        "category": "analytics",
+        "keywords": [
+          "dsh",
+          "dsh-plugin",
+          "dsh-bundle",
+          "tokens",
+          "analytics",
+          "offline"
+        ],
+        "labels": [
+          "offline"
+        ]
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "publishTimestamp": 1797515796,
+          "engines": {
+            "dsh": "^0.2.3-alpha.4"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "d1281c9b7e0aae22499c8738d4ea62f09ec624de",
+            "path": "dsh-tokenscope"
           }
         }
       ]
