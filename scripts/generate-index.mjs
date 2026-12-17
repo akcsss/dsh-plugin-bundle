@@ -23,11 +23,12 @@ const INDEX_HEADER = {
     zh: 'DSH 插件合集（lili-luo）',
   },
   description: {
-    en: 'Community DeepSeek Harness model provider bundles with multi-account pools, quota tracking, and native ACP integration.',
-    zh: 'DeepSeek Harness 社区模型接入插件合集，提供多账号池、额度监控与原生 ACP 集成。',
+    en: 'DeepSeek Harness community plugins for local usage analytics, model providers, account pools and native ACP integration.',
+    zh: 'DeepSeek Harness 社区插件合集，提供本地用量分析、模型接入、多账号池与原生 ACP 集成。',
   },
   metadata: {
     categories: {
+      analytics: { title: { en: 'Usage analytics', zh: '用量分析' } },
       'llm-provider': {
         title: {
           en: 'Model providers',
@@ -36,6 +37,7 @@ const INDEX_HEADER = {
       },
     },
     labels: {
+      offline: { title: { en: 'Local only', zh: '本地运行' } },
       acp: {
         title: {
           en: 'ACP',
@@ -73,6 +75,7 @@ const PREFERRED_ORDER = [
 ]
 
 const PLUGIN_TAXONOMY = {
+  'dsh-tokenscope': { category: 'analytics', labels: ['offline'] },
   'dsh-llm-antigravity-acp': {
     category: 'llm-provider',
     labels: ['acp', 'multi-account', 'quota'],

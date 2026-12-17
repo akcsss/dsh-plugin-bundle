@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "TokenScope usage insights",
+    "description": "Explore token usage by date, model, provider, workspace, session and agent. Builds a local incremental index without API keys or a billing plugin."
+  }
+}
