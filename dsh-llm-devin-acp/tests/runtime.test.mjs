@@ -327,6 +327,18 @@ test('a quota failure before any output moves the conversation to the next accou
   assert.equal(rows.find(row => row.id === 'b').cooldown, undefined)
 })
 
+test('a pre-cancelled request preserves the provider-specific CLIENT_ABORT code', async (t) => {
+  const { runtime } = makeRuntime()
+  t.after(() => runtime.dispose())
+  const request = { model: 'swe-2-high', provider: 'devin', messages: [userMessage('hi')], signal: AbortSignal.abort() }
+  await assert.rejects(collect(runtime.stream(request)), (error) => {
+    assert.ok(error instanceof LlmError)
+    assert.equal(error.code, 'CLIENT_ABORT')
+    assert.equal(error.failure.code, 'CLIENT_ABORT')
+    return true
+  })
+})
+
 test('a request without any signed-in account fails with an actionable AUTH error', async () => {
   const { runtime } = makeRuntime()
   await assert.rejects(collect(runtime.stream({ provider: 'devin', model: 'swe-2-high', sessionId: 'sess-5', messages: [userMessage('hi')] })), (error) => {

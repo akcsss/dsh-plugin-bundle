@@ -39,6 +39,12 @@ const CATALOG_FILE = 'catalog.json';
 const SESSION_LINKS_FILE = 'session-links.json';
 const MAX_PERSISTED_SESSION_LINKS = 500;
 export { classifyError } from "./acp-turn.js";
+/** Early DSH 0.2 releases accepted provider codes directly and had no fromFailure. */
+function providerError(failure) {
+    if (typeof LlmError.fromFailure === 'function')
+        return LlmError.fromFailure(failure);
+    return new LlmError(failure.message, failure.code, failure);
+}
 /** Cooldown length for one switchable failure. */
 function cooldownFor(code) {
     if (code === 'RATE_LIMIT')
@@ -709,7 +715,7 @@ export class DevinRuntime {
             const failure = classifyError(error);
             slot.state = 'error';
             slot.error = failure.message;
-            throw new LlmError(failure.message, failure.code, failure);
+            throw providerError(failure);
         }).finally(() => { slot.starting = undefined; });
         return slot.starting;
     }
@@ -734,7 +740,7 @@ export class DevinRuntime {
             }
             catch (error) {
                 const { code } = classifyError(error);
-                throw new LlmError(labeled(code, code === 'AUTH' ? 'Devin 账号认证失败：请重新登录或更换 API Key' : 'Devin ACP 认证未完成，请检查连接后重试'), code);
+                throw providerError({ code, message: labeled(code, code === 'AUTH' ? 'Devin 账号认证失败：请重新登录或更换 API Key' : 'Devin ACP 认证未完成，请检查连接后重试') });
             }
         }
         catch (error) {
@@ -805,7 +811,7 @@ export class DevinRuntime {
             slot.error = failure.message;
             if (failure.code === 'AUTH')
                 this.pool.exhaust(accountId, Date.now() + AUTH_COOLDOWN_MS, failure.message);
-            throw new LlmError(failure.message, failure.code);
+            throw providerError(failure);
         }
     }
     /**
@@ -1078,7 +1084,7 @@ export class DevinRuntime {
     binary() {
         const binary = this.preflight?.binary || this.host.command();
         if (binary.length === 0)
-            throw new LlmError(labeled('CLI_NOT_FOUND', '未找到 devin CLI'), 'CLI_NOT_FOUND');
+            throw providerError({ code: 'CLI_NOT_FOUND', message: labeled('CLI_NOT_FOUND', '未找到 devin CLI') });
         return binary;
     }
     sandboxSlot(accountId) {
@@ -1924,7 +1930,7 @@ export class DevinRuntime {
                             failures.push(`${this.labelOf(slot)}：${failure.message}`);
                             continue;
                         }
-                        throw new LlmError(failure.message, failure.code, failure);
+                        throw providerError(failure);
                     }
                     if (switchAccount)
                         continue;
@@ -2545,7 +2551,7 @@ export class DevinRuntime {
             if (this.disposed)
                 throw new LlmError('Devin provider is disposed', 'TRANSPORT');
             if (options.signal?.aborted)
-                throw new LlmError('Devin request was cancelled', 'CLIENT_ABORT');
+                throw providerError({ code: 'CLIENT_ABORT', message: 'Devin request was cancelled' });
             yield* this.streamLocked(options, key);
         }
         finally {
@@ -2613,7 +2619,7 @@ export class DevinRuntime {
                 catch (error) {
                     const failure = classifyError(error);
                     if (emitted || !SWITCHABLE.has(failure.code))
-                        throw new LlmError(failure.message, failure.code, failure);
+                        throw providerError(failure);
                     this.pool.exhaust(layout.id, Date.now() + cooldownFor(failure.code), failure.message, failure.code);
                     slot.error = failure.message;
                     failures.push(`${this.labelOf(slot)}：${failure.message}`);
@@ -2768,7 +2774,7 @@ export class DevinRuntime {
                         const failure = chunk.reason.failure;
                         if (!produced && !turn.hasToolActivity) {
                             // Nothing reached the user yet: let the scheduler try another account.
-                            throw new LlmError(failure.message, failure.code, failure);
+                            throw providerError(failure);
                         }
                         if (SWITCHABLE.has(failure.code)) {
                             const cooldownMs = cooldownFor(failure.code);
