@@ -1923,14 +1923,16 @@ test('inheritNativeStateFrom carries backgroundSubagentCallIds and steerHandedOf
   t2.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sub_2', name: 'invoke_subagent', status: 'failed' })
   assert.deepEqual(states2, [false], 'once all inherited subagents fail, backgroundSubagentActive resets to false')
 
-  // Part B: native-tool arriving while turn.steerHandedOff is true is skipped in pumpStep (clean stop, no leaked agy_native).
+  // Part B: native-tool entering batch[0] BEFORE steerHandedOff flips during parkSettleMs is still filtered out.
   const tYield = new AcpTurn('t_skip_mirror', true, true)
-  tYield.steerHandedOff = true
   tYield.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'late_rf', name: 'read_file', title: 'read_file', status: 'in_progress' })
-  tYield.pushDone({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } })
+  setTimeout(() => {
+    tYield.steerHandedOff = true
+    tYield.pushDone({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } })
+  }, 15)
   const chunks = []
   for await (const c of pumpStep(tYield, {
-    parkSettleMs: 10,
+    parkSettleMs: 50,
     maxContinuations: 0,
     continuePrompt: async () => ({ stopReason: 'end_turn' }),
     cancel: () => undefined,
@@ -1939,87 +1941,100 @@ test('inheritNativeStateFrom carries backgroundSubagentCallIds and steerHandedOf
     chunks.push(c)
   }
   assert.equal(finishOf(chunks).reason.kind, 'stop')
-  assert.equal(toolCallsOf(chunks).length, 0, 'native-tool must not emit agy_native once turn.steerHandedOff is true')
+  assert.equal(toolCallsOf(chunks).length, 0, 'native-tool in batch[0] must be dropped if steerHandedOff flips during parkSettleMs')
 })
 
 test('MCP call parked during mirror-step steer image read preserves deferred steer for deliverResults, and signal abort cleans up active turn', async () => {
   // Part A: MCP call parks while resumeAfterToolStep awaits readImage(steerImage) -> MCP call executes first,
   // and deliverResults delivers BOTH the MCP result AND the deferred steer message!
-  let readStarted, releaseRead
+  let readStarted, releaseRead, mcpParked
   const waitRead = new Promise(r => { readStarted = r })
   const readGate = new Promise(r => { releaseRead = r })
-  let deliveredMcpText = ''
-  const harness = createMockAcpHarness({
-    onPrompt: async (entry) => {
-      await callMockMcp(entry.mcp, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'mock', version: '1.0' } } })
-      // Step 1: native tool starts & yields for steer
-      entry.update({ sessionUpdate: 'tool_call', toolCallId: 'nt_1', name: 'run_command', title: 'prep', status: 'in_progress' })
-      // Wait until Step 2 enters resumeAfterToolStep and starts reading the steered image, THEN fire an MCP tool call!
-      await waitRead
-      const mcpPromise = callMockMcp(entry.mcp, {
-        jsonrpc: '2.0',
-        id: 2,
-        method: 'tools/call',
-        params: { name: 'send_media', arguments: { kind: 'image' } },
-      })
-      // Give HTTP bridge time to park on `turn` even under heavy parallel load, then unblock readImage.
-      await new Promise(r => setTimeout(r, 100))
-      releaseRead()
-      const mcpResp = await mcpPromise
-      deliveredMcpText = (mcpResp?.result?.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('\n')
-      entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DEFERRED_STEER_DELIVERED' } })
-      entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 } })
-    },
-  })
-  const { runtime, adapter } = makeRuntime(harness, {
-    host: {
-      steerCoalesceMs: 10,
-      readImage: async (block) => {
-        readStarted()
-        await readGate
-        return { data: `b64:${block.attachment.attachmentId}`, mimeType: 'image/png' }
-      },
-    },
-  })
-  const base = {
-    provider: 'antigravity',
-    model: 'gemini-4-hydrogen',
-    reasoningEffort: 'low',
-    sessionId: 'S-defer-steer-mcp',
-    tools: [
-      MIRROR_TOOL_SCHEMA,
-      { name: 'send_media', description: 'media', parameters: { type: 'object', properties: { kind: { type: 'string' } } } },
-    ],
+  const waitMcpParked = new Promise(r => { mcpParked = r })
+  const origPark = AcpTurn.prototype.park
+  AcpTurn.prototype.park = function (...args) {
+    const res = origPark.apply(this, args)
+    mcpParked()
+    return res
   }
-  const u1 = user('u1', 'Start')
-  const uSteer = userWithImage('u_steer_deferred', 'KEEP_THIS_STEER_TEXT', 'att_def')
+  let deliveredMcpText = ''
+  try {
+    const harness = createMockAcpHarness({
+      onPrompt: async (entry) => {
+        await callMockMcp(entry.mcp, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'mock', version: '1.0' } } })
+        // Step 1: native tool starts & yields for steer
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'nt_1', name: 'run_command', title: 'prep', status: 'in_progress' })
+        // Wait until Step 2 enters resumeAfterToolStep and starts reading the steered image, THEN fire an MCP tool call!
+        await waitRead
+        const mcpPromise = callMockMcp(entry.mcp, {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'send_media', arguments: { kind: 'image' } },
+        })
+        // Wait deterministically until turn.park() actually executes before releasing readImage.
+        await waitMcpParked
+        releaseRead()
+        const mcpResp = await mcpPromise
+        deliveredMcpText = (mcpResp?.result?.content ?? []).filter(c => c.type === 'text').map(c => c.text).join('\n')
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DEFERRED_STEER_DELIVERED' } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 } })
+      },
+    })
+    const { runtime, adapter } = makeRuntime(harness, {
+      host: {
+        steerCoalesceMs: 10,
+        readImage: async (block) => {
+          readStarted()
+          await readGate
+          return { data: `b64:${block.attachment.attachmentId}`, mimeType: 'image/png' }
+        },
+      },
+    })
+    const base = {
+      provider: 'antigravity',
+      model: 'gemini-4-hydrogen',
+      reasoningEffort: 'low',
+      sessionId: 'S-defer-steer-mcp',
+      tools: [
+        MIRROR_TOOL_SCHEMA,
+        { name: 'send_media', description: 'media', parameters: { type: 'object', properties: { kind: { type: 'string' } } } },
+      ],
+    }
+    const u1 = user('u1', 'Start')
+    const uSteer = userWithImage('u_steer_deferred', 'KEEP_THIS_STEER_TEXT', 'att_def')
 
-  const s1 = await collect(adapter.stream({ ...base, messages: [u1] }))
-  const c1 = toolCallsOf(s1)
-  const mirrorExec = runtime.executeNativeMirrorTool(c1[0].id, JSON.parse(c1[0].arguments))
-  runtime.notifyNextStepInput('S-defer-steer-mcp', [uSteer])
-  const o1 = await mirrorExec
+    const s1 = await collect(adapter.stream({ ...base, messages: [u1] }))
+    const c1 = toolCallsOf(s1)
+    const mirrorExec = runtime.executeNativeMirrorTool(c1[0].id, JSON.parse(c1[0].arguments))
+    runtime.notifyNextStepInput('S-defer-steer-mcp', [uSteer])
+    const o1 = await mirrorExec
 
-  // Step 2: resumeAfterToolStep awaits readImage(uSteer); send_media parks during that await -> Step 2 emits send_media!
-  const msgs2 = [u1, assistantFrom('a1', s1), toolResultMsg('tr1', c1[0].id, o1), uSteer]
-  const s2 = await collect(adapter.stream({ ...base, messages: msgs2 }))
-  assert.equal(finishOf(s2).reason.kind, 'tool-calls')
-  const c2 = toolCallsOf(s2)
-  assert.equal(c2[0].name, 'send_media', 'parked MCP call must be handed to DSH instead of abandoned')
+    // Step 2: resumeAfterToolStep awaits readImage(uSteer); send_media parks during that await -> Step 2 emits send_media!
+    const msgs2 = [u1, assistantFrom('a1', s1), toolResultMsg('tr1', c1[0].id, o1), uSteer]
+    const s2 = await collect(adapter.stream({ ...base, messages: msgs2 }))
+    assert.equal(finishOf(s2).reason.kind, 'tool-calls')
+    const c2 = toolCallsOf(s2)
+    assert.equal(c2[0].name, 'send_media', 'parked MCP call must be handed to DSH instead of abandoned')
 
-  // Step 3: DSH returns send_media result (with no new messages after it) -> deliverResults MUST still deliver deferred uSteer!
-  const msgs3 = [
-    ...msgs2,
-    assistantFrom('a2', s2),
-    { id: 'tr2', role: 'tool', toolCallId: c2[0].id, content: [{ type: 'text', text: 'media ok' }] },
-  ]
-  const s3 = await collect(adapter.stream({ ...base, messages: msgs3 }))
-  assert.equal(finishOf(s3).reason.kind, 'stop')
-  assert.equal(textOf(s3), 'DEFERRED_STEER_DELIVERED')
-  assert.ok(deliveredMcpText.includes('media ok'), 'MCP result delivered')
-  assert.ok(deliveredMcpText.includes('KEEP_THIS_STEER_TEXT'), 'deferred steer text must not be lost when MCP parks mid-read')
+    // Step 3: DSH returns send_media result (with no new messages after it) -> deliverResults MUST still deliver deferred uSteer!
+    const msgs3 = [
+      ...msgs2,
+      assistantFrom('a2', s2),
+      { id: 'tr2', role: 'tool', toolCallId: c2[0].id, content: [{ type: 'text', text: 'media ok' }] },
+    ]
+    const s3 = await collect(adapter.stream({ ...base, messages: msgs3 }))
+    assert.equal(finishOf(s3).reason.kind, 'stop')
+    assert.equal(textOf(s3), 'DEFERRED_STEER_DELIVERED')
+    assert.ok(deliveredMcpText.includes('media ok'), 'MCP result delivered')
+    assert.ok(deliveredMcpText.includes('KEEP_THIS_STEER_TEXT'), 'deferred steer text must not be lost when MCP parks mid-read')
+  } finally {
+    AcpTurn.prototype.park = origPark
+  }
 
   // Part B: aborting options.signal during resumeAfterToolStep readImage tears down the active turn cleanly (no leak).
+  const u1 = user('u1', 'Start')
+  const uSteer = userWithImage('u_steer_deferred', 'KEEP_THIS_STEER_TEXT', 'att_def')
   let readBStarted, releaseReadB
   const waitReadB = new Promise(r => { readBStarted = r })
   const readBGate = new Promise(r => { releaseReadB = r })

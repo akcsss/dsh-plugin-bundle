@@ -2343,7 +2343,7 @@ export class AntigravityRuntime {
                         conv.steerDispatching = true;
                         try {
                             const extraBlocks = unsent.length > 0
-                                ? await inputPrompt(unsent, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
+                                ? await inputPrompt(unsent, this.safeReadImage, { omitPureToolUpdates: true, cloak: promptCloak })
                                 : [];
                             if (this.disposed
                                 || Boolean(options.signal?.aborted)
@@ -2355,6 +2355,13 @@ export class AntigravityRuntime {
                                 || handoff.turn.steerHandedOff) {
                                 handoffStillValid = false;
                             }
+                            else if (handoff.turn.hasUnsettledParkedCalls()) {
+                                // An MCP tool call parked on `handoff.turn` during async image reads: stay on
+                                // `handoff.turn` to deliver that MCP work first and flush unsent/toolDelta in `deliverResults`.
+                                handoff.turn.deferredSteerExtras.push(...unsent);
+                                if (toolDelta.length > 0)
+                                    handoff.turn.deferredToolDeltas.push(toolDelta);
+                            }
                             else {
                                 if (toolDelta.length > 0)
                                     extraBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` });
@@ -2364,9 +2371,6 @@ export class AntigravityRuntime {
                                         turn3.inheritNativeStateFrom(handoff.turn);
                                         for (const ev of handoff.turn.drainBufferedVisibleEvents())
                                             turn3.events.push(ev);
-                                        if (handoff.turn.hasUnsettledParkedCalls()) {
-                                            handoff.turn.abandon('Superseded by newer user interjection.');
-                                        }
                                         handoff.turn.steerHandedOff = true;
                                         conv.turn = turn3;
                                         this.startConcurrentSteerPrompt(conv, proc, handoff.turn, turn3, extraBlocks);
@@ -2384,14 +2388,16 @@ export class AntigravityRuntime {
                                             || conv.steerHandoff !== undefined) {
                                             handoffStillValid = false;
                                         }
+                                        else if (handoff.turn.hasUnsettledParkedCalls()) {
+                                            handoff.turn.deferredSteerExtras.push(...unsent);
+                                            if (toolDelta.length > 0)
+                                                handoff.turn.deferredToolDeltas.push(toolDelta);
+                                        }
                                         else if (handoff.turn.promptError === undefined) {
                                             const turn3 = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled);
                                             turn3.inheritNativeStateFrom(handoff.turn);
                                             for (const ev of handoff.turn.drainBufferedVisibleEvents())
                                                 turn3.events.push(ev);
-                                            if (handoff.turn.hasUnsettledParkedCalls()) {
-                                                handoff.turn.abandon('Superseded by newer user interjection.');
-                                            }
                                             conv.turn = turn3;
                                             this.startPrompt(conv, proc, extraBlocks);
                                         }
@@ -3591,7 +3597,7 @@ export class AntigravityRuntime {
         conv.steerDispatching = true;
         try {
             const extraBlocks = steerExtras.length > 0
-                ? await inputPrompt(steerExtras, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
+                ? await inputPrompt(steerExtras, this.safeReadImage, { omitPureToolUpdates: true, cloak: promptCloak })
                 : [];
             // Re-check abort, liveness, and ownership after async image resolution.
             if (Boolean(signal?.aborted)) {
@@ -3699,7 +3705,12 @@ export class AntigravityRuntime {
             if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
                 return 'mismatch';
         }
-        const deferredExtras = [...turn.deferredSteerExtras];
+        const currentById = new Map();
+        for (const m of messages) {
+            if (typeof m.id === 'string' && m.id.length > 0)
+                currentById.set(m.id, m);
+        }
+        const deferredExtras = turn.deferredSteerExtras.map(m => (typeof m.id === 'string' && m.id.length > 0 ? currentById.get(m.id) ?? m : m));
         const deferredDeltas = [...turn.deferredToolDeltas];
         const freshNonPure = extras.filter(m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')));
         const seenExtraKeys = new Set();
@@ -3789,6 +3800,16 @@ export class AntigravityRuntime {
     isTurnLive(turn) {
         return !turn.finished && !turn.promptEnded;
     }
+    /** Fault-tolerant image resolver for steer prompts: logs and degrades to `[image ... unavailable]`. */
+    safeReadImage = async (block) => {
+        try {
+            return await this.host.readImage(block);
+        }
+        catch (error) {
+            this.host.log.warn(`antigravity-acp: failed to read steered image ${block.attachment.attachmentId}: ${error instanceof Error ? error.message : String(error)}`);
+            return undefined;
+        }
+    };
     /**
      * Convert one DSH tool result into MCP content whose text stays within
      * `MAX_BRIDGE_RESULT_BYTES`, so `agy`'s own output truncation never cuts the

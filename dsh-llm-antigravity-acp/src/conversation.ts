@@ -1225,13 +1225,19 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           if (next.kind === 'native-tool' && turn.steerHandedOff) continue
           batch.push(next)
         }
+        // Re-filter after the `parkSettleMs` window in case a steer handoff armed
+        // while waiting for sibling calls; real parked MCP calls still proceed.
+        const effectiveBatch = turn.steerHandedOff
+          ? batch.filter(item => item.kind === 'park')
+          : batch
+        if (effectiveBatch.length === 0) break
         // Register the full batch before yielding any block so a steer arriving
         // between yields sees every call in the batch atomically.
-        for (const item of batch) {
+        for (const item of effectiveBatch) {
           if (item.kind === 'park') turn.pendingCalls.set(item.call.id, item.call)
           else turn.pendingMirrorCalls.set(item.call.id, item.call)
         }
-        for (const item of batch) {
+        for (const item of effectiveBatch) {
           const blockIndex = index++
           if (item.kind === 'park') {
             const call = item.call
