@@ -253,8 +253,10 @@ export function apply(ctx, config) {
         if (typeof offAdapter === 'function')
             yield offAdapter;
         const offSessionEvent = ctx.on?.('session/event', (session, event) => {
-            const sessionId = session?.id ?? session?.header?.id;
-            if (typeof sessionId !== 'string' || sessionId.length === 0)
+            const sessionId = (typeof session?.header?.id === 'string' && session.header.id.length > 0)
+                ? session.header.id
+                : (typeof session?.id === 'string' && session.id.length > 0 ? session.id : '');
+            if (sessionId.length === 0)
                 return;
             if (event?.type === 'agent/inbox/spliced') {
                 const data = event.data;
@@ -274,7 +276,7 @@ export function apply(ctx, config) {
         if (typeof tools?.include !== 'function')
             return;
         const mirrorTool = createNativeMirrorTool((callId, args, signal) => runtime.executeNativeMirrorTool(callId, args, signal));
-        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => current(config.mirrorNativeSteps) !== false);
+        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => runtime.mirrorNativeSteps());
         toolsCtx.effect(() => tools.include(mirrorRegistry), 'antigravity-acp: native mirror tool');
     });
     ctx.inject(['settings'], (settingsCtx) => {

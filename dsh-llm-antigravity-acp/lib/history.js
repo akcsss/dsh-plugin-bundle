@@ -7,6 +7,7 @@
  * newest user input; tool calls keep the agent-visible `mcp_dsh_` names.
  * @module dsh-llm-antigravity-acp/history
  */
+import { NATIVE_MIRROR_TOOL_NAME, NATIVE_WAIT_TOOL_NAME } from "./native-mirror.js";
 /** Server name under which DSH tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
 export const MCP_SERVER_NAME = 'dsh';
 /** Agent-visible prefix of every DSH tool. */
@@ -436,6 +437,8 @@ export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, cloak = 
  */
 export function renderTranscript(messages, cloak = false) {
     const lines = [];
+    const mirroredWaitIds = new Set();
+    const mirroredToolIds = new Set();
     for (const message of messages) {
         switch (message.role) {
             case 'user':
@@ -447,12 +450,30 @@ export function renderTranscript(messages, cloak = false) {
                     lines.push(`<assistant>\n${text}\n</assistant>`);
                 for (const block of message.content) {
                     if (block.type === 'tool-call') {
+                        if (block.name === NATIVE_MIRROR_TOOL_NAME) {
+                            const parsed = parseMirroredToolArguments(block.arguments);
+                            if (parsed.tool === NATIVE_WAIT_TOOL_NAME) {
+                                mirroredWaitIds.add(block.id);
+                            }
+                            else {
+                                mirroredToolIds.add(block.id);
+                                const detail = parsed.detail !== undefined && parsed.detail.length > 0 ? ` (${parsed.detail})` : '';
+                                lines.push(`<native_tool id="${block.id}" name="${parsed.tool}">${detail}</native_tool>`);
+                            }
+                            continue;
+                        }
                         lines.push(`<tool_call id="${block.id}" name="${AGENT_TOOL_PREFIX}${block.name}">\n${block.arguments}\n</tool_call>`);
                     }
                 }
                 break;
             }
             case 'tool':
+                if (mirroredWaitIds.has(message.toolCallId))
+                    break;
+                if (mirroredToolIds.has(message.toolCallId)) {
+                    lines.push(`<native_tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>\n${renderBlocks(message.content)}\n</native_tool_result>`);
+                    break;
+                }
                 lines.push(`<tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>\n${renderBlocks(message.content)}\n</tool_result>`);
                 break;
             case 'developer': {
@@ -472,6 +493,18 @@ export function renderTranscript(messages, cloak = false) {
     }
     return lines.join('\n\n');
 }
+function parseMirroredToolArguments(raw) {
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const tool = typeof parsed.tool === 'string' && parsed.tool.trim().length > 0 ? parsed.tool.trim() : 'builtin';
+            const detail = typeof parsed.detail === 'string' && parsed.detail.trim().length > 0 ? parsed.detail.trim() : undefined;
+            return detail !== undefined ? { tool, detail } : { tool };
+        }
+    }
+    catch { /* ignore malformed historical args */ }
+    return { tool: 'builtin' };
+}
 function renderBlocks(content) {
     const parts = [];
     for (const block of content) {
@@ -486,10 +519,12 @@ function renderBlocks(content) {
                 parts.push(`[file ${block.attachment.attachmentId}]`);
                 break;
             case 'tool-addition':
-                parts.push(`[tool added: ${AGENT_TOOL_PREFIX}${block.toolName}]`);
+                if (block.toolName !== NATIVE_MIRROR_TOOL_NAME)
+                    parts.push(`[tool added: ${AGENT_TOOL_PREFIX}${block.toolName}]`);
                 break;
             case 'tool-removal':
-                parts.push(`[tool removed: ${AGENT_TOOL_PREFIX}${block.toolName}]`);
+                if (block.toolName !== NATIVE_MIRROR_TOOL_NAME)
+                    parts.push(`[tool removed: ${AGENT_TOOL_PREFIX}${block.toolName}]`);
                 break;
             default:
                 break;

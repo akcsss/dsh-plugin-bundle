@@ -64,6 +64,9 @@ export class JsonRpcPeer {
   private readonly pending = new Map<number, PendingRequest>()
   private buffer = ''
   private closed: Error | undefined
+  private readonly lineQueue: string[] = []
+  private drainScheduled = false
+  private endPending = false
 
   /**
    * @param input - stream carrying frames from the remote peer.
@@ -73,7 +76,13 @@ export class JsonRpcPeer {
   constructor(input: Readable, private readonly output: Writable, private readonly handlers: JsonRpcHandlers) {
     input.setEncoding('utf8')
     input.on('data', (chunk: string) => this.onData(chunk))
-    input.on('end', () => this.close(new JsonRpcClosedError('ACP stream ended')))
+    input.on('end', () => {
+      if (this.drainScheduled || this.lineQueue.length > 0) {
+        this.endPending = true
+      } else {
+        this.close(new JsonRpcClosedError('ACP stream ended'))
+      }
+    })
     input.on('error', (error: Error) => this.close(error))
     output.on('error', (error: Error) => this.close(error))
   }
@@ -159,12 +168,33 @@ export class JsonRpcPeer {
     while (newline >= 0) {
       const line = this.buffer.slice(0, newline).trim()
       this.buffer = this.buffer.slice(newline + 1)
-      if (line.length > 0) this.onLine(line)
+      if (line.length > 0) this.lineQueue.push(line)
       newline = this.buffer.indexOf('\n')
+    }
+    if (!this.drainScheduled) this.drainLines()
+  }
+
+  private drainLines(): void {
+    this.drainScheduled = false
+    while (this.lineQueue.length > 0 && this.closed === undefined) {
+      const line = this.lineQueue.shift() as string
+      const settledResponse = this.onLine(line)
+      // Yield one microtask after a JSON-RPC response so Promise `.then`/`.catch`
+      // continuations (e.g. switching `conv.turn` on `session/prompt` completion)
+      // run before any subsequent `session/update` frames that landed in the same read.
+      if (settledResponse) {
+        this.drainScheduled = true
+        queueMicrotask(() => this.drainLines())
+        return
+      }
+    }
+    if (this.endPending && this.closed === undefined) {
+      this.endPending = false
+      this.close(new JsonRpcClosedError('ACP stream ended'))
     }
   }
 
-  private onLine(line: string): void {
+  private onLine(line: string): boolean {
     let message: Record<string, unknown>
     try {
       const parsed: unknown = JSON.parse(line)
@@ -173,17 +203,17 @@ export class JsonRpcPeer {
     } catch (_malformedFrame) {
       // A malformed frame is dropped; the link and in-flight requests stay usable.
       this.handlers.onProtocolError?.(`unparsable frame: ${line.slice(0, 200)}`)
-      return
+      return false
     }
     const method = typeof message.method === 'string' ? message.method : undefined
     const id = message.id
     if (method === undefined) {
       if (typeof id !== 'number') {
         this.handlers.onProtocolError?.(`response without numeric id: ${line.slice(0, 200)}`)
-        return
+        return false
       }
       const pending = this.pending.get(id)
-      if (pending === undefined) return
+      if (pending === undefined) return false
       this.pending.delete(id)
       if (message.error !== undefined) {
         const rpc = message.error as JsonRpcErrorObject
@@ -195,7 +225,7 @@ export class JsonRpcPeer {
       } else {
         pending.resolve(message.result)
       }
-      return
+      return true
     }
     if (id === undefined || id === null) {
       try {
@@ -203,7 +233,7 @@ export class JsonRpcPeer {
       } catch (error) {
         this.handlers.onProtocolError?.(`notification handler for ${method} failed: ${String(error)}`)
       }
-      return
+      return false
     }
     void Promise.resolve()
       .then(() => this.handlers.onRequest(method, message.params))
@@ -216,5 +246,6 @@ export class JsonRpcPeer {
           this.write({ jsonrpc: '2.0', id, error: rpc })
         },
       )
+    return false
   }
 }
