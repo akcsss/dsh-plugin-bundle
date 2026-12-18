@@ -6,7 +6,7 @@
 
 | 目录 | 内容 |
 |---|---|
-| [`dsh-tokenscope`](./dsh-tokenscope) | TokenScope 用量洞察：直接读取 DSH 会话事件，按日期、模型、供应商、项目、会话与智能体分析 Token。独立安装，本地增量索引，无需计费插件。 |
+| [`dsh-tokenscope`](./dsh-tokenscope) | TokenScope 用量洞察：用日历定位用量高峰，按模型展开供应商明细，支持模型归并、峰谷价与渠道美元估价。独立安装，默认离线，无需计费插件。 |
 | [`dsh-llm-antigravity-acp`](./dsh-llm-antigravity-acp) | 用本机官方 `agy acp` 把 Antigravity 接成 DSH 一级模型。登录态留在官方进程里，插件不保存钥匙，也不把请求转到别的网关。 |
 | [`dsh-llm-devin-acp`](./dsh-llm-devin-acp) | Cognition Devin 一级模型提供方：支持 ACP（`devin acp` 原生执行）与反代（直连 `GetChatMessage`、DSH 执行工具、双上下文 Proxy Fusion、历史图片前缀保活及轻量缓存续期）双引擎、账号全量模型与推理强度、多账号池（浏览器登录 / API Key / 本机登录）与自动换号、实时周配额监控。 |
 | [`dsh-llm-dumate`](./dsh-llm-dumate) | 百度搭子（DuMate）一级模型提供方：精简呈现 8 款实测稳定主力模型（过滤高频秒限流与冗余马甲，全部支持视觉与思考、底层透明路由与双通道 429 自动切换、工具回图）、浏览器一键登录 / Cookie 校验 / 桌面端只读会话、积分余额监控、每日签到及成长计划自动化。 |

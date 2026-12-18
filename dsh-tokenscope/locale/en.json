@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "TokenScope usage insights",
-    "description": "Explore token usage by date, model, provider, workspace, session and agent. Builds a local incremental index without API keys or a billing plugin."
+    "description": "Explore daily usage on a calendar and compare providers within each model. Group models and estimate USD costs with peak and provider-specific rates. Usage stays local; public price updates are optional."
   }
 }

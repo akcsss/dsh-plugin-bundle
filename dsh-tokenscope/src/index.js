@@ -6,9 +6,9 @@ import { createReader, parseRange } from './report.js'
 
 export const inject = ['sessionPersistence', 'webServer']
 
-export function reportRoute(reader, indexer) {
+function ownerRoute(path, handle) {
   return {
-    kind: 'exact', path: '/api/tokenscope/v1/report', auth: 'required',
+    kind: 'exact', path: `/api/tokenscope/v1/${path}`, auth: 'required',
     async handler(req, res, peer) {
       function send(code, payload) {
         if (res.destroyed) return
@@ -20,21 +20,38 @@ export function reportRoute(reader, indexer) {
         req.headers['sec-fetch-site'] !== 'same-origin') {
         return send(403, { error: 'owner_required' })
       }
-      if (req.method !== 'GET') return send(405, { error: 'read_only' })
-      let range
       try {
-        range = parseRange(new URL(req.url, 'http://localhost').searchParams)
-      } catch {
-        return send(400, { error: 'invalid_range' })
-      }
-      try {
-        const report = await reader.query(range)
-        send(200, { ...report, progress: indexer.progress() })
+        await handle(req, send)
       } catch {
         send(503, { error: 'report_unavailable' })
       }
     },
   }
+}
+
+export function reportRoute(reader, indexer) {
+  return ownerRoute('report', async (req, send) => {
+    if (req.method !== 'GET') return send(405, { error: 'read_only' })
+    let range
+    try {
+      range = parseRange(new URL(req.url, 'http://localhost').searchParams,
+        req.headers['x-tokenscope-aliases'], req.headers['x-tokenscope-rates'])
+    } catch {
+      return send(400, { error: 'invalid_range' })
+    }
+    const report = await reader.query(range)
+    send(200, { ...report, progress: indexer.progress() })
+  })
+}
+
+export function pricesRoute(reader) {
+  return ownerRoute('prices', async (req, send) => {
+    if (req.method === 'GET') return send(200, await reader.prices())
+    if (req.method !== 'POST') return send(405, { error: 'invalid_method' })
+    const mode = req.headers['x-tokenscope-sync']
+    if (!['now', 'auto'].includes(mode)) return send(400, { error: 'invalid_mode' })
+    send(200, await reader.prices(mode))
+  })
 }
 
 export function dataDirectory(ctx, env = process.env) {
@@ -54,6 +71,7 @@ export function apply(ctx) {
     try { await Promise.all([indexer.close(), reader.close()]) } finally { ledger.close() }
   }, 'TokenScope: close readers and ledger')
   ctx.effect(() => ctx.webServer.register(reportRoute(reader, indexer)), 'TokenScope: owner report')
+  ctx.effect(() => ctx.webServer.register(pricesRoute(reader)), 'TokenScope: public rates')
   ctx.on('session/event', indexer.notify, { global: true })
   indexer.start()
 }

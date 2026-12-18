@@ -2,8 +2,8 @@
 
 The sidebar and action glyphs in `src/client.js` use path data from
 [Lucide](https://github.com/lucide-icons/lucide) (`chart-no-axes-column`,
-`chart-area`, `arrow-down`, `refresh-cw`, `download`, `x`), combined into single SVG paths.
-`arrow-down`, `download` and `x` are derived from Feather. [Upstream notices](https://github.com/lucide-icons/lucide/blob/main/LICENSE):
+`chart-area`, `arrow-down`, `refresh-cw`, `download`, `x`, `merge`, `rotate-ccw`, `dollar-sign`, `pencil`, `calendar-days`, `chevron-left`, `chevron-right`), combined into single SVG paths.
+`arrow-down`, `download`, `x`, `dollar-sign`, `chevron-left`, `chevron-right` and `rotate-ccw` are derived from Feather. [Upstream notices](https://github.com/lucide-icons/lucide/blob/main/LICENSE):
 
 ## ISC License
 
@@ -21,9 +21,14 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-## The MIT License (MIT) for Feather icons
+## MIT License for Feather icons and models.dev price data
 
 Copyright (c) 2013-present Cole Bemis
+
+The offline model rate snapshot in `src/pricing.js` uses text prices from
+[models.dev](https://github.com/anomalyco/models.dev/blob/dev/LICENSE).
+
+Copyright (c) 2025 models.dev
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

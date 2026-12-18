@@ -1,8 +1,14 @@
 # TokenScope · 用量洞察
 
-**DSH 的本地 Token 分析面板，由 [lili-luo](https://github.com/lili-luo) 开发。** 读取 DeepSeek Harness 已记录的模型用量，在同一页对比模型、供应商、工作区、会话、智能体和请求类型。无外部计费服务、API Key、遥测或安装脚本。
+**DSH 的本地 Token 分析面板，由 [lili-luo](https://github.com/lili-luo) 开发。** 读取 DeepSeek Harness 已记录的模型用量，在同一页对比模型、供应商、工作区、会话、智能体和请求类型。可离线估算美元费用并按需同步公开价格，无需 API Key 或计费插件。
 
-TokenScope is a local usage explorer for DeepSeek Harness Web. It indexes provider-reported usage directly from session events. Open **TokenScope** in the sidebar, choose a date range, select a day for its model breakdown, or download the current report as JSON or CSV. It reports tokens, not prices or account balances.
+TokenScope is a local usage explorer for DeepSeek Harness Web. Open **TokenScope** in the sidebar to explore usage, USD estimates, a monthly heatmap and daily breakdowns by model and provider. **Prices** offers optional public catalog updates, model defaults and provider-specific overrides. Estimated costs are not account charges. JSON and CSV exports include the priced coverage and range.
+
+## 1.2.0 更新
+
+- 在用量日历里点选一天，展开模型即可对比各供应商的调用、Token 和预估费用。支持自然周、自然月及滚动日期范围。
+- 可按原始 ID、自动匹配或自定义规则归并模型。先按原始模型和供应商计价，再合并展示；未上报、零用量与未定价分别标注。
+- 从 1.1.1 升级时继续使用原有本地索引，无需重新导入旧账。默认使用内置价格，只有手动同步或开启自动更新才会访问 models.dev。费用是估算值，不是账单。
 
 ## 安装
 
@@ -16,10 +22,30 @@ dsh plugin --profile web add "git+https://github.com/lili-luo/dsh-plugin-bundle.
 
 首次启用后点击侧栏 **用量洞察**，索引未完成时显示进度和已处理部分的结果。
 
-- **时间和对照**：今天、近 7 天、近 30 天、全部或自定义日期，包含首尾，按报表标注的宿主时区划分。非比率指标与紧邻的同天数自然日比较；本期可能含尚未结束的今天。全部历史、上期有缺日或对照基数为零时省略变化率。
+- **时间和对照**：本周从周一算起，本月从 1 日算起，均截至今天；近 7 天、近 30 天为滚动窗口。也可以选今天、全部或自定义日期，包含首尾，按报表标注的宿主时区划分。可比较的指标对照紧邻的同天数自然日。本期可能含尚未结束的今天。全部历史、上期有缺日或对照基数为零时省略变化率。
+- **用量日历**：在按日展示的趋势区选择日历图标，按月翻页。颜色深浅以整个查询区间的指标最大值为参照，费用按估价下界着色。无记录的日期不可选；虚线表示有记录但缺少该指标，实测为零仍可选。点选日期会联动模型占比和明细。方向键在当前月内移动焦点。
 - **趋势**：点选顶部指标切换总量、调用、未缓存输入、输出和缓存命中率。面积图、柱状图可切换。单日按当地钟点展示原生记录；若混入历史日汇总，标出可定位到小时的调用数，全天合计仍包含历史数据。仅有日汇总时保留日视图。超过 366 天的长区间仅展示有记录的日期。
 - **追踪峰值**：点击峰值或某日数据点，模型占比与六维明细切换到当日，顶部和趋势保持整个区间。环图可按 Token 或调用次数比较，前四名以外合为其他。点模型或供应商名称可筛选全页，再点顶部条件即可移除。
-- **明细和导出**：搜索和排序只作用于当前明细表。JSON 包含本次报表和选中日明细；CSV 包含总计、时间和各维度的独立汇总。各维度是同一批调用的不同分组，不能相加。会话只列出并导出按 Token 排序的前 100 名，总计涵盖全部会话。
+- **来源明细**：展开模型名下的来源，逐行对比各供应商的已上报调用、输入、输出和估价。模型行占比以所选范围为分母，来源行以该模型的已上报 Token 为分母。只有缺报记录时显示未上报次数，不当成真实的零用量或缺价。点供应商名可同时筛选模型和供应商，顶部条件可分别移除。
+- **导出**：搜索和排序只作用于当前明细表。JSON 的 `models[].providers` 和 CSV 的 `models:providers` 记录来源拆分，选中日也有独立明细；CSV 最后一列 `provider` 仅用于这些拆分行。各维度是同一批调用的不同分组，不能相加。会话只列出并导出按 Token 排序的前 100 名，总计涵盖全部会话。
+
+### 模型归并
+
+点击「模型占比」旁的合并图标。默认**自动匹配**已知模型的供应商前缀、参数后缀和版本写法，例如 `glm-5.3` 与 `zai-glm-5-3`。**手动调整**在自动结果上按供应商和原始 ID 设置例外：勾选多行，填入同一个统计名称后应用；选一行可单独列出，回转箭头可撤销该行规则。**原始 ID** 按完整 ID 统计，保留手动规则以便切回。
+
+偏好保存在当前浏览器，手动模式随同源报表请求提交规则。归并影响模型排行、筛选、明细和导出，不改写账本或供应商小计。切换归并方式后会清除原有的模型筛选。
+
+### 美元估价与峰谷价
+
+点击顶部费用指标查看费用趋势和 USD 占比。点击 **价目表** 查看本期模型、缺价项或完整目录，可按模型或供应商搜索。单价为 **USD / 百万文本 Token**，输入、缓存读、缓存写、输出分别计算；已上报的推理量只在独立推理单价存在时从输出中拆出。各原始模型先计价，再按展示名称汇总。估算不代表订阅、余额、搜索、图片或音视频的实际扣款。
+
+在价目表中点模型，先选 **适用范围** 再填写。供应商专属价优先于模型手填默认价，随后回退到公开目录和内置快照。用 DSH 上报的供应商标识与计价模型匹配，不区分同一标识下的账号或站点。历史导入和未知来源只用默认规则。选中专属价后点「沿用模型默认价」再应用，即可撤销这一条；不会影响其他供应商。只给一个来源补价时，其他缺价来源仍计入未定价。JSON 中 `pricing.used[].providers` 标明生效来源和专属费率。
+
+- **价格来源**：手填价优先，其次为最近成功同步的 [Models.dev 公开目录](https://models.dev/experimental/v2.0/api.json)，最后为 2026-12-17 的内置快照。按厂商目录中的模型标识匹配，选用主要模型厂商的标准文本价格。缺价用量单列，不按免费计算。覆盖率为已定价 Token / 已记录 Token，缺失用量另计。价格随查询重算，更新目录会改变历史估值，但不修改原始用量账本。
+- **更新**：首次安装默认离线。立即同步由 DSH 宿主下载固定的公开目录，不向上游提交使用记录、模型清单、密钥或自定义价格。勾选自动更新并应用后，仅在看板可见且距离上次成功同步已满 6 小时时检查；失败沿用前次缓存或内置价。上游是实验性 API，非实时账单。缓存只保存公开费率、时间与 ETag，位置为 `<当前 DSH 配置目录>/data/dsh-tokenscope/usage.sqlite.prices.json`。
+- **峰谷**：默认开启。[DeepSeek 官方美元价目表](https://api-docs.deepseek.com/quick_start/pricing/)在 2026-12-17 核对：北京时间周一至周五 09:00–12:00、14:00–18:00，含起点、不含终点；高峰为谷价的 2 倍。周末（含调休上班日）和中国节假日全天谷价。按国务院公布的 [2026](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm)、[2027](https://www.gov.cn/zhengce/content/202611/content_7085101.htm) 放假区间处理。用宿主的结算事件时间判断，不受报表所在时区影响。无倍率的模型按固定价。关闭峰谷后全天按基础价估算；手填倍率 1 表示固定价，其他倍率沿用上述时段。
+- **精度**：支持目录中单次输入长度决定的文本价格档位，按实际输入总量判档。缺缓存单价的已知缓存用量、未分桶的输入按普通输入价估算；存在多个写入有效期时取 5 分钟、30 分钟、1 小时中首个可用价。手填价替代该模型全部档位，单价可设为 0，空白缓存价沿用输入价。手填价与开关保存在当前浏览器，仅向同源报表接口提交。
+- **区间**：只有日期的历史汇总无法准确拆分峰谷或逐次上下文；缺节假日表年份的潜在高峰也按时段未知处理。`usd`、`usdHigh` 是已定价部分在上述假设下的估计上下界，并非实际账单上下限。趋势、USD 占比及排序按下界；`peakUsd + valleyUsd + flatUsd + unknownUsd` 对应下界，可能有显示舍入差异。缺价的行金额为空。JSON 还包含本期匹配的费率及来源，分享前请检查自定义价格与模型标识。
 
 ## 计量规则
 
@@ -27,11 +53,11 @@ dsh plugin --profile web add "git+https://github.com/lili-luo/dsh-plugin-bundle.
 - **总量**：未缓存输入 + 缓存读 + 缓存写 + 输出。缓存字段不完整且存在可信总量时，用总量扣除输出得到输入，未能分桶的差值单列。缺少完整字段且没有可信总量时，只统计已知项。推理属于输出，避免重复累加。
 - **覆盖率**：`已上报调用 / (已上报调用 + 未上报)`。缺失或无效用量记录单独显示，不据文本长度推算。无事件的调用和宿主之外的消费不在范围内。
 - **缓存命中率**：按输入 Token 加权。只有部分调用上报缓存读取时，显示已知样本命中率和其输入覆盖率；导出中的 `cacheRate` 为空，`measuredRate` 是已知部分的比率。旧汇总仅反映历史文件已保存的字段，不能还原当时的缺报情况。
-- **归因**：保留供应商和模型标识，合并形如 `[context=...,fast=...]` 的参数后缀。已知的 DeepSeek V4.1 Flash 版本标签和旧账中的 `flash` 在报表中合并；原生的短名 `flash` 保持原样。供应商指日志记录的路由标识，不识别其背后的私有网关或账户。
+- **归因**：自动匹配保留版本与型号差异（如 Flash、FlashX 和 Pro）。旧账中的 `flash` 归入 DeepSeek V4.1 Flash，原生短名 `flash` 保持原样。供应商指日志记录的路由标识，不识别其背后的私有网关或账户。
 
 ## 架构与隐私
 
-代码按 [DSH](https://github.com/deepseek-ai/deepseek-harness) 公开会话契约独立实现。旧工作流使用过 [KenZ 的用量计费看板](https://github.com/kenz1117/dsh-ui-usage-billing)，这里将旧账作为可选的数据交换格式。TokenScope 常规运行无需加载该插件、使用其接口或改动其界面。
+代码按 [DSH](https://github.com/deepseek-ai/deepseek-harness) 公开会话契约独立实现。按来源定价、模型来源拆分和用量日历的功能设计参考了 [KenZ 的用量计费看板](https://github.com/kenz1117/dsh-ui-usage-billing) 的公开说明。旧账只作为可选的数据交换格式。TokenScope 常规运行无需加载该插件、使用其接口或改动其界面。
 
 | 模块 | 职责 |
 | --- | --- |
@@ -39,6 +65,7 @@ dsh plugin --profile web add "git+https://github.com/lili-luo/dsh-plugin-bundle.
 | [sync](src/sync.js) | 只读历史回放、分叉边界、合并实时通知与定期核对 |
 | [ledger](src/ledger.js) | SQLite 事务内同时提交计量行和读取位置，按会话与序号去重 |
 | [report](src/report.js) | 独立只读线程生成报表，同一查询合并请求，按账本版本失效缓存 |
+| [pricing](src/pricing.js) / [catalog](src/catalog.js) | 美元估价、时段规则、费率校验与公开价格缓存 |
 | [host](src/index.js) / [client](src/client.js) | DSH 所有者访问检查、原生侧栏、双语面板、浏览器本地导出 |
 
 存储位置为 `<当前 DSH 配置目录>/data/dsh-tokenscope/usage.sqlite`。目录内还可能有 SQLite 的 WAL 和共享内存文件。只保存计数、时间、过滤后的路由标识、匿名化显示用的哈希、游标及必要的归因状态；不复制消息、标题、工具参数、完整目录或凭据。哈希只用于减少标识暴露，并非加密。导出仍包含模型、供应商和使用模式，分享前请检查。
@@ -57,7 +84,7 @@ node tools/reconcile.mjs --db /path/to/usage.sqlite --source /path/to/ledger.jso
 
 支持 `version: 1`、`sessions[].id`、`fold.total`、`fold.byDayModels`。同名 `.changes` 存在时自动读取，也可用 `--changes` 指定。只接受与主账本时间匹配的变更集，按会话替换，绝不把两个总数相加。历史文件可能很大，工具在独立进程一次读取；无需在插件启动时导入。
 
-检查 `overlap`（同源会话）、`onlyHistory`（仅旧账可见）、`candidateTokens`（候选历史量）、`attemptDifference`（尝试口径差异）和 `residualDifference`（剩余差额）。两边统计截点不同时，活跃会话可能继续增长。`unresolvedSessions` 非零时会阻止写入。确认预览后，使用同一命令追加 `--apply`。
+检查 `overlap`（同源会话）、`onlyHistory`（仅旧账可见）、`candidateTokens`（候选历史量）、`attemptDifference`（尝试口径差异）和 `residualDifference`（剩余差额）。两边统计截点不同时，活跃会话可能继续增长。`unresolvedSessions` 或 `conflictingRows` 非零时会阻止写入。确认预览且 `pendingRows` 大于零后，使用同一命令追加 `--apply`。详见[迁移对账指南](tools/README.md)。
 
 旧数据只导入原生索引缺少的会话，按日和模型保存；缺少的项目、路由和智能体归属标注为「历史导入」。没有请求级时间戳的旧数据保留原日期。重复导入相同记录会跳过，已有键的数据冲突则整批回滚。原生会话再次出现时，查询自动排除同一会话的汇总。预览中的候选量是相对原生日志的差异，不是下一次写入的净增量。
 
@@ -71,4 +98,4 @@ node --test tests/*.test.mjs
 
 测试使用合成事件和隔离数据库，覆盖分叉、重试、缺报、游标恢复、读取冲突、历史导入、日期边界、权限与敏感字段过滤。规模用例生成 240 个会话、44 天、61,440 次调用，验证 11,673,600,000 Token 的各维度守恒，并检查未变化的重放不会产生新提交。输出耗时用于本机比较，不代表真实日志解压速度。
 
-MIT © lili-luo · [界面图标许可](THIRD_PARTY.md)
+MIT © lili-luo · [图标与价格数据许可](THIRD_PARTY.md)

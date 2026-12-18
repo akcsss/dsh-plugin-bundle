@@ -1,5 +1,10 @@
 import { Worker, parentPort, workerData } from 'node:worker_threads'
 import { Ledger } from './ledger.js'
+import { decodeAliases, family, modelResolver, validLabel } from './models.js'
+import { Catalog } from './catalog.js'
+import { addCost, bundled, costFields, estimate, finishCost, parseRates, priceResolver, snapshotDate } from './pricing.js'
+
+export { family }
 
 // The host owns the reporting calendar. Use local midnights, not 24-hour
 // arithmetic: a daylight-saving transition can shorten or extend a day.
@@ -13,15 +18,24 @@ export function validDay(day) {
     dayOf(new Date(`${day}T12:00:00`)) === day
 }
 
-export function parseRange(params) {
+export function parseRange(params, aliasHeader, ratesHeader) {
   const range = {}
   for (const [key, value] of params) {
     if (Object.hasOwn(range, key)) throw new RangeError('Duplicate field')
-    if (key === 'model' || key === 'provider') {
-      if (!/^[a-z\d][a-z\d ._:/@+\-\[\]=,#]{0,127}$/i.test(value)) throw new RangeError('Invalid dimension')
+    if (key === 'tariff') {
+      if (!['peak', 'base'].includes(value)) throw new RangeError('Invalid price mode')
+    } else if (key === 'grouping') {
+      if (!['auto', 'raw', 'manual'].includes(value)) throw new RangeError('Invalid model grouping')
+    } else if (key === 'model' || key === 'provider') {
+      if (!validLabel(value)) throw new RangeError('Invalid dimension')
     } else if (!['from', 'to', 'day'].includes(key) || !validDay(value)) throw new RangeError('Invalid date')
     range[key] = value
   }
+  if (aliasHeader !== undefined) {
+    if (range.grouping !== 'manual') throw new RangeError('Unexpected model aliases')
+    range.aliases = decodeAliases(aliasHeader)
+  }
+  if (ratesHeader !== undefined) range.rates = parseRates(ratesHeader)
   const { from = '', to = '9999', day } = range
   if (from > to || (day && (day < from || day > to))) throw new RangeError('Inconsistent reporting interval')
   return range
@@ -41,7 +55,7 @@ function previousPeriod(from, to) {
 function empty() {
   return { tokens: 0, input: 0, uncached: 0, read: 0, write: 0, output: 0, reasoning: 0,
     calls: 0, missing: 0, cacheRate: null, measuredRate: null, measuredInput: 0,
-    unknownCache: 0, unknownReasoning: 0, partial: 0 }
+    unknownCache: 0, unknownReasoning: 0, partial: 0, ...costFields() }
 }
 
 function record(stats, row) {
@@ -50,6 +64,7 @@ function record(stats, row) {
     return
   }
   const n = row.calls ?? 1
+  addCost(stats, row.quote, row)
   stats.calls += n
   stats.tokens += row.total
   stats.input += row.total - row.output
@@ -67,6 +82,7 @@ function record(stats, row) {
 }
 
 function finish(stats) {
+  finishCost(stats)
   if (stats.measuredInput > 0) stats.measuredRate = stats.read / stats.measuredInput
   if (!stats.unknownCache) stats.cacheRate = stats.measuredRate
   if (![stats.tokens, stats.calls, stats.missing].every(Number.isSafeInteger)) throw new RangeError('Counter overflow')
@@ -80,18 +96,10 @@ function group(table, key, row) {
     table.set(key, stats)
   }
   record(stats, row)
+  return stats
 }
 
 const rank = map => Array.from(map.values(), finish).sort((a, b) => b.tokens - a.tokens || a.key.localeCompare(b.key))
-
-// Display-only grouping. Keep ambiguous short names on live providers intact.
-export function family(name, imported = false) {
-  const base = name.replace(/\[[\w.-]+=[^\[\],]+(?:,[\w.-]+=[^\[\],]+)*\]$/, '') || name
-  if ((imported && base === 'flash') || /^(?:[\w.-]+\/)?(?:person-)?deepseek-v4[.-]?1-flash(?:-(?:26)?1017)?$/i.test(base)) {
-    return 'DeepSeek V4.1 Flash'
-  }
-  return base
-}
 
 function breakdown() {
   return { models: new Map(), providers: new Map(), projects: new Map(), sessions: new Map(),
@@ -99,7 +107,8 @@ function breakdown() {
 }
 
 function collect(tables, row, model) {
-  group(tables.models, model, row)
+  const modelStats = group(tables.models, model, row)
+  group(modelStats.providers ??= new Map(), row.provider, row)
   group(tables.providers, row.provider, row)
   group(tables.projects, row.project, row)
   group(tables.sessions, row.id.slice(0, 12), row)
@@ -111,12 +120,13 @@ function rankings(tables) {
   const result = { sessionsTotal: tables.sessions.size }
   for (const [name, table] of Object.entries(tables)) {
     const rows = rank(table)
+    if (name === 'models') for (const model of rows) model.providers = rank(model.providers)
     result[name] = name === 'sessions' ? rows.slice(0, 100) : rows
   }
   return result
 }
 
-export function buildReport(ledger, range = {}, now = Date.now()) {
+export function buildReport(ledger, range = {}, now = Date.now(), catalog = null) {
   const { from, to, day } = range
   const start = from ? Date.parse(`${from}T00:00:00`) : 0
   const prior = previousPeriod(from, to)
@@ -129,11 +139,20 @@ export function buildReport(ledger, range = {}, now = Date.now()) {
   const tables = breakdown(), detailTables = breakdown(), detailTotals = empty()
   const days = new Map(), hours = new Map()
   const single = !!from && from === to
+  const resolveModel = modelResolver(range)
+  const resolvePrice = priceResolver(catalog?.cards, range.rates)
+  const prices = new Map()
+  const peak = range.tariff !== 'base'
+  const sources = new Map()
   let importedCalls = 0
   function add(row, stamp) {
     if (range.provider && row.provider !== range.provider) return
-    const model = family(row.model, row.kind === 'imported')
+    const model = resolveModel(row)
     if (range.model && model !== range.model) return
+    const price = resolvePrice(row)
+    // Ledger iterators supply detached, short-lived rows. The derived quote
+    // is shared by all dimensions and never persisted to the session index.
+    row.quote = estimate(row, price.rate, peak)
     if (from && stamp < from) {
       if (prior && stamp >= prior.from) {
         if (!row.missing) prior.recorded.add(stamp)
@@ -142,6 +161,24 @@ export function buildReport(ledger, range = {}, now = Date.now()) {
       return
     }
     record(totals, row)
+    // Keep one default card per billing ID. Its route rows show which price
+    // was actually applied, independent of display aliases and encounter order.
+    if (!prices.has(price.id)) prices.set(price.id, { ...(price.fallback ?? price), calls: 0, tokens: 0, providers: new Map() })
+    const usage = prices.get(price.id)
+    if (!usage.providers.has(row.provider)) usage.providers.set(row.provider, {
+      provider: row.provider, source: price.source, calls: 0, tokens: 0,
+      ...(price.source === 'provider' && { rate: price.rate }),
+    })
+    if (!row.missing) {
+      const channel = usage.providers.get(row.provider)
+      channel.calls += row.calls ?? 1
+      channel.tokens += row.total
+      usage.calls += row.calls ?? 1
+      usage.tokens += row.total
+    }
+    const route = `${row.provider}\0${row.model}`
+    if (!sources.has(route)) sources.set(route, { provider: row.provider, id: row.model,
+      suggested: family(row.model, row.kind === 'imported'), name: model })
     group(days, stamp, row)
     collect(tables, row, model)
     if (row.kind === 'imported') importedCalls += row.calls
@@ -157,10 +194,14 @@ export function buildReport(ledger, range = {}, now = Date.now()) {
     add({ ...row, agent: 'imported', kind: 'imported', project: 'imported', provider: 'imported' }, row.day)
   }
   const chronological = table => Array.from(table.values(), finish).sort((a, b) => a.key.localeCompare(b.key))
+  for (const price of prices.values()) price.providers = [...price.providers.values()].sort((a, b) => b.tokens - a.tokens)
   return {
     zone: Intl.DateTimeFormat().resolvedOptions().timeZone, today: dayOf(now), updatedAt: now,
     from: from ?? null, to: to ?? null,
     filters: { model: range.model ?? null, provider: range.provider ?? null },
+    grouping: range.grouping ?? 'auto', modelSources: [...sources.values()],
+    pricing: { currency: 'USD', peak, snapshotDate, checkedAt: catalog?.checkedAt ?? 0,
+      count: catalog?.cards.size ?? 0, failed: catalog?.failed ?? false, used: [...prices.values()] },
     totals: finish(totals), importedCalls, ...rankings(tables), days: chronological(days),
     hours: single && !importedCalls ? chronological(hours) : null,
     // Never assign a synthetic timestamp to a daily import.
@@ -175,10 +216,21 @@ export function buildReport(ledger, range = {}, now = Date.now()) {
 // source logs. Slow scans do not hold the DSH event loop or open write locks.
 if (parentPort && workerData?.tokenScopeReader) {
   const ledger = new Ledger(workerData.tokenScopeReader, { readOnly: true })
+  const catalog = new Catalog(`${workerData.tokenScopeReader}.prices.json`)
   const cache = new Map()
   let epoch
-  parentPort.on('message', ({ key, range }) => {
+  parentPort.on('message', async ({ key, range, prices }) => {
     try {
+      if (prices) {
+        if (prices !== 'read') {
+          await catalog.sync(prices === 'now')
+          cache.clear()
+        }
+        const rates = [...new Map([...bundled, ...catalog.cards])].map(([id, rate]) =>
+          ({ id, rate, source: catalog.cards.has(id) ? 'models.dev' : 'snapshot' }))
+        parentPort.postMessage({ key, report: { ...catalog.status(), snapshotDate, rates } })
+        return
+      }
       const version = ledger.version()
       if (version !== epoch) {
         cache.clear()
@@ -186,7 +238,7 @@ if (parentPort && workerData?.tokenScopeReader) {
       }
       let report = cache.get(key)
       if (!report || dayOf(Date.now()) !== report.today) {
-        report = ledger.snapshot(() => buildReport(ledger, range))
+        report = ledger.snapshot(() => buildReport(ledger, range, Date.now(), catalog))
         if (cache.size >= 6) cache.delete(cache.keys().next().value)
         cache.set(key, report)
       }
@@ -220,18 +272,24 @@ export function createReader(path) {
     worker.unref()
     return worker
   }
+  async function request(key, payload) {
+    if (closed) throw new Error('Closed reader')
+    if (requests.has(key)) return requests.get(key).promise
+    if (requests.size >= 12) throw new Error('Busy reader')
+    thread ??= start()
+    const pending = Promise.withResolvers()
+    requests.set(key, pending)
+    thread.ref()
+    thread.postMessage({ key, ...payload })
+    try { return await pending.promise } finally { if (!requests.size) thread?.unref() }
+  }
   return {
-    async query(range) {
-      if (closed) throw new Error('Closed reader')
-      const key = JSON.stringify([range.from, range.to, range.day, range.model, range.provider])
-      if (requests.has(key)) return requests.get(key).promise
-      if (requests.size >= 12) throw new Error('Busy reader')
-      thread ??= start()
-      const pending = Promise.withResolvers()
-      requests.set(key, pending)
-      thread.ref()
-      thread.postMessage({ key, range })
-      try { return await pending.promise } finally { if (!requests.size) thread?.unref() }
+    query(range) {
+      const key = JSON.stringify([range.from, range.to, range.day, range.model, range.provider, range.grouping, range.aliases, range.tariff, range.rates])
+      return request(key, { range })
+    },
+    prices(mode = 'read') {
+      return request(`prices:${mode}`, { prices: mode })
     },
     async close() {
       closed = true

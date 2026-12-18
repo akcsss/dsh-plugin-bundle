@@ -37,7 +37,7 @@ const INDEX_HEADER = {
       },
     },
     labels: {
-      offline: { title: { en: 'Local only', zh: '本地运行' } },
+      offline: { title: { en: 'Offline by default', zh: '默认离线' } },
       acp: {
         title: {
           en: 'ACP',
