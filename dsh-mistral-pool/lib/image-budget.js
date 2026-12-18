@@ -13,7 +13,8 @@ export const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
 export const DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM = 4
 
 const IMAGE_LIMIT_TEXT_RE = /too many images|maximum (?:number of )?images|max(?:imum)?\s+\d+\s+images|image(?:s)?\s+(?:count|limit|cap)\s*(?:exceeded|reached|of)|exceeds?\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:number\s+of\s+)?images/i
-const CODE_3051_RE = /(?:"code"\s*:\s*"?3051"?|\bcode[\s:=]+3051\b|\b3051\b)/i
+// Bare 3051 can be a token count or a request ID. Require a complete code value.
+const CODE_3051_RE = /(?:["']code["']\s*:\s*|\bcode(?:\s*[:=]\s*|\s+))(?:["']3051["']|3051\b(?!\.\d))/i
 const PARSE_LIMIT_RE = /(?:maximum(?:\s+(?:number\s+of|allowed))?|max(?:imum)?|at\s+most|up\s+to|limit\s+of|exceed(?:s|ed)?(?:\s+the)?(?:\s+limit\s+of)?)\s+(\d+)\s+images?\b/i
 
 /**
