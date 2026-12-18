@@ -91,6 +91,7 @@ export const Config = z.object({
     promptCloak: maybeVolatile(z.boolean().default(true)),
     quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
     quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
+    mirrorNativeSteps: maybeVolatile(z.boolean().default(true)),
     // The published schemastery declarations type `.volatile()` fields as plain values.
 });
 /**

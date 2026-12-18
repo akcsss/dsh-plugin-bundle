@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME } from "./conversation.js";
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME } from "./history.js";
+import { NATIVE_MIRROR_TOOL_NAME } from "./native-mirror.js";
 import { digest } from "./util.js";
 /**
  * DSH built-in filesystem, shell, job, and MCP-resource tools that duplicate
@@ -45,9 +46,10 @@ export const NATIVE_OVERLAPPING_DSH_TOOLS = new Set([
 export function filterToolsForEngineMode(tools, engineMode) {
     if (tools === undefined || tools.length === 0)
         return [];
+    const withoutMirror = tools.filter(tool => tool.name !== NATIVE_MIRROR_TOOL_NAME);
     if (engineMode === 'bridge')
-        return [...tools];
-    return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name));
+        return withoutMirror;
+    return withoutMirror.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name));
 }
 function nonEmpty(value) {
     return typeof value === 'string' && value.length > 0 ? value : undefined;
