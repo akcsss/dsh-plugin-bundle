@@ -13,7 +13,7 @@ const sources = [
   ['Community store', 'https://qianyumeng0228.github.io/dsh-store/index-installable.json'],
 ]
 async function json(url, missingOK = false) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(30000), credentials: 'omit' })
+  const res = await fetch(url, { signal: AbortSignal.timeout(url.startsWith('https://whoishuhu.github.io/') ? 90000 : 30000), credentials: 'omit' })
   if (missingOK && res.status === 404) return null
   if (!res.ok) throw Error(`HTTP ${res.status}`)
   let size = 0

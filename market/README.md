@@ -24,6 +24,16 @@ The [source index](../index.json) pins a commit for each version. The [latest re
 
 索引中的版本固定到具体提交。可选下载安装包并核对 `SHA256SUMS`，解压后通过「添加插件」选择含清单的 `package` 目录。旧版 Git 用户继续通过原索引更新即可。请勿同时启用同一插件的 Git 与 npm 两个副本。各目录中的兼容范围以 `engines.dsh` 为准。
 
+## Provider settings · 模型设置
+
+Screenshots of the actual settings components rendered in an offline test host with sample data. These do not represent live accounts, prices or quotas. 下图由插件实际设置组件在离线测试环境中渲染，账号、模型与额度均为示例；不同版本的宿主控件可能略有差异。
+
+| Antigravity ACP · 模型与执行方式 | Devin ACP · 登录与模型选择 |
+| --- | --- |
+| ![Antigravity settings](shots/dsh-llm-antigravity-acp.png) | ![Devin settings](shots/dsh-llm-devin-acp.png) |
+| **DuMate · 账号与模型** | **Mistral · 路由与密钥池** |
+| ![DuMate settings](shots/dsh-llm-dumate.png) | ![Mistral routing](shots/dsh-mistral-pool.png) |
+
 ## TokenScope · 公共价目表示例
 
 Public catalog search and peak pricing preview in DSH Web. These are examples, not live quotes. 真实界面的局部截图，仅展示公开价格，已移除同步时间，不含会话或账号数据。
