@@ -787,6 +787,7 @@ export class AntigravityRuntime {
         try {
             const plan = await readSubscriptionPlan({
                 layout: slot.layout,
+                binary: this.binary,
                 env: slot.env,
                 runCommand: this.host.runCommand,
                 ...this.host.cloudCodeTransport !== undefined ? { transport: this.host.cloudCodeTransport } : {},

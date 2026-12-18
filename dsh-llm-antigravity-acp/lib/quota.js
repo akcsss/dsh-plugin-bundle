@@ -349,6 +349,7 @@ export class QuotaReader {
             try {
                 const inspected = await inspectCloudCodeAccount({
                     layout,
+                    binary: this.binary(),
                     env,
                     runCommand: this.run,
                     unhealthyHosts: this.unhealthyHosts,

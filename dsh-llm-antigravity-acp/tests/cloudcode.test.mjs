@@ -297,15 +297,22 @@ test('inspectCloudCodeAccount refreshes expired OAuth tokens and falls back from
 
   const seenUrls = []
   const seenAuth = []
+  const renewals = []
+  const accountEnv = { HOME: layout.homeDir }
   const result = await inspectCloudCodeAccount({
     layout,
     platform: 'linux',
-    runCommand: async () => ({ code: 1, stdout: '', stderr: '' }),
+    binary: 'fixture-agy',
+    env: accountEnv,
+    runCommand: async (args, timeout, env) => {
+      renewals.push({ args, timeout, env })
+      writeFileSync(join(appDir, 'antigravity-oauth-token'), JSON.stringify({
+        id_token_email: 'student@example.edu', token: { access_token: 'fresh-tok' },
+      }))
+      return { code: 0, stdout: '', stderr: '' }
+    },
     transport: async (url, headers) => {
       seenUrls.push(url)
-      if (url.includes('oauth2.googleapis.com/token')) {
-        return { status: 200, body: { access_token: 'fresh-tok' } }
-      }
       seenAuth.push(headers.authorization)
       if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
         return { status: 503, body: 'unavailable' }
@@ -343,6 +350,8 @@ test('inspectCloudCodeAccount refreshes expired OAuth tokens and falls back from
   assert.ok(result)
   assert.equal(result.subscriptionTier, 'PRO')
   assert.equal(result.subscriptionName, 'Google AI Pro')
+  assert.deepEqual(renewals, [{ args: ['fixture-agy', '-p', '/usage', '--output-format', 'json'], timeout: 45000, env: accountEnv }])
+  assert.ok(seenUrls.every(url => !url.includes('oauth2.googleapis.com')))
   assert.ok(seenAuth.every(a => a === 'Bearer fresh-tok'))
   assert.ok(seenUrls.some(u => u.startsWith('https://daily-cloudcode-pa.sandbox.googleapis.com')))
   assert.deepEqual(result.models.map(m => m.id), ['gemini-3.8-flash'])

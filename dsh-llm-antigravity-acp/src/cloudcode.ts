@@ -37,18 +37,6 @@ export const CLOUD_CODE_HOSTS = [
 /** Official Hub egress User-Agent matching installed Antigravity 2.29.0 (`cl=1013060670`). */
 export const OFFICIAL_HUB_USER_AGENT = 'antigravity/hub/2.29.0 (aidev_client; os_type=darwin; arch=arm64; cl=1013060670)'
 
-const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token'
-const OAUTH_CANDIDATE_CLIENTS = [
-  {
-    id: '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com',
-    secret: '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',
-  },
-  {
-    id: '884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com',
-    secret: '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',
-  },
-] as const
-
 const TOKEN_REFRESH_SKEW_MS = 5 * 60_000
 const REQUEST_TIMEOUT_MS = 15_000
 const ENDPOINT_UNHEALTHY_TTL_MS = 60_000
@@ -211,34 +199,30 @@ export function createCloudCodeTransport(run: CommandRunner): CloudCodeTransport
   }
 }
 
-async function refreshAccessToken(
-  refreshToken: string,
-  transport: CloudCodeTransport,
-  env?: NodeJS.ProcessEnv,
-): Promise<string | undefined> {
-  for (const client of OAUTH_CANDIDATE_CLIENTS) {
-    const form = new URLSearchParams({
-      client_id: client.id,
-      client_secret: client.secret,
-      refresh_token: refreshToken,
-      grant_type: 'refresh_token',
-    }).toString()
+// Renewal belongs to the signed-in CLI. Never bundle an OAuth client secret,
+// submit a refresh token ourselves, or pass either one on a command line.
+function renewOnce(options: {
+  layout: AccountLayout
+  binary?: string | undefined
+  runCommand: CommandRunner
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+}, previous: StoredOAuthCredential) {
+  let attempted = false
+  return async (): Promise<string | undefined> => {
+    if (attempted || !options.binary || !previous.refreshToken || !options.env) return undefined
+    attempted = true
     try {
-      const res = await transport(
-        OAUTH_TOKEN_URL,
-        { 'content-type': 'application/x-www-form-urlencoded' },
-        form,
-        env,
-      )
-      const body = asRecord(res.body)
-      if (res.status >= 200 && res.status < 300 && typeof body?.access_token === 'string' && body.access_token.length > 0) {
-        return body.access_token
-      }
+      const result = await options.runCommand([options.binary, '-p', '/usage', '--output-format', 'json'], 45_000, options.env)
+      if (result.code !== 0) return undefined
+      const fresh = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
+      if (!fresh?.accessToken || fresh.accessToken === previous.accessToken) return undefined
+      if (previous.email && fresh.email !== previous.email) return undefined
+      return fresh.accessToken
     } catch {
-      // Try next candidate OAuth client.
+      return undefined
     }
   }
-  return undefined
 }
 
 /**
@@ -925,6 +909,7 @@ export function parseVerificationRequired(body: unknown): { message: string, ver
  */
 export async function readSubscriptionPlan(options: {
   layout: AccountLayout
+  binary?: string | undefined
   env?: NodeJS.ProcessEnv
   runCommand: CommandRunner
   transport?: CloudCodeTransport
@@ -936,11 +921,12 @@ export async function readSubscriptionPlan(options: {
 
   const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
   const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
+  const renew = renewOnce(options, cred)
   let accessToken = cred.accessToken
   const needsRefresh = accessToken.length === 0
     || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS)
   if (needsRefresh && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) accessToken = refreshed
   }
   if (accessToken.length === 0) return undefined
@@ -954,7 +940,7 @@ export async function readSubscriptionPlan(options: {
     options.env,
   )
   if (loadRes.status === 401 && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) {
       accessToken = refreshed
       loadRes = await postWithFallback(
@@ -989,6 +975,7 @@ export async function readSubscriptionPlan(options: {
  */
 export async function inspectCloudCodeAccount(options: {
   layout: AccountLayout
+  binary?: string | undefined
   env?: NodeJS.ProcessEnv
   runCommand: CommandRunner
   transport?: CloudCodeTransport
@@ -1000,11 +987,12 @@ export async function inspectCloudCodeAccount(options: {
 
   const unhealthyHosts = options.unhealthyHosts ?? new Map<string, number>()
   const transport = options.transport ?? createCloudCodeTransport(options.runCommand)
+  const renew = renewOnce(options, cred)
   let accessToken = cred.accessToken
   const needsRefresh = accessToken.length === 0
     || (cred.expiryMs !== undefined && cred.expiryMs <= Date.now() + TOKEN_REFRESH_SKEW_MS)
   if (needsRefresh && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) accessToken = refreshed
   }
   if (accessToken.length === 0) return undefined
@@ -1019,7 +1007,7 @@ export async function inspectCloudCodeAccount(options: {
   )
   // Retry once on 401 if a refresh token is available.
   if (loadRes.status === 401 && cred.refreshToken !== undefined) {
-    const refreshed = await refreshAccessToken(cred.refreshToken, transport, options.env)
+    const refreshed = await renew()
     if (refreshed !== undefined) {
       accessToken = refreshed
       loadRes = await postWithFallback(
