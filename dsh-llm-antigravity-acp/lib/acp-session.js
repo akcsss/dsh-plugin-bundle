@@ -37,6 +37,29 @@ export function permissionState(conv) {
         advertisedToolNames: conv.advertisedToolNames,
     };
 }
+/** Background user-role sources injected by DSH context providers rather than human/plugin steering. */
+const BACKGROUND_STEER_SOURCES = new Set([
+    'runtime-context',
+    'skill-catalog',
+    'tool-manager-catalog',
+    'time-context',
+    'agent-instructions',
+    'repeat-tool-reminder',
+]);
+/**
+ * Whether one `next-step` inbox message is foreground steering input that should
+ * be forwarded mid-turn rather than a passive background context snapshot.
+ * @param message - candidate message inserted into `next-step`.
+ * @returns true for foreground user-role messages.
+ */
+export function isForegroundSteerMessage(message) {
+    if (message.role !== 'user')
+        return false;
+    const kind = message.source?.kind;
+    if (typeof kind === 'string' && BACKGROUND_STEER_SOURCES.has(kind))
+        return false;
+    return true;
+}
 /** Provider ids this plugin registered under, so transcripts saved under `antigravity-acp` also continue in place. */
 const LEGACY_PROVIDER_IDS = new Set(['antigravity', 'antigravity-acp']);
 /**

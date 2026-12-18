@@ -14,6 +14,7 @@ import { AntigravityAdapter } from "./adapter.js";
 import { FALLBACK_MODELS } from "./catalog.js";
 import { current } from "./config.js";
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual } from "./migrate.js";
+import { createNativeMirrorRegistry, createNativeMirrorTool } from "./native-mirror.js";
 import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses } from "./preflight.js";
 import { AntigravityRemote, registerRemote } from "./remote.js";
 import { AntigravityRuntime } from "./runtime.js";
@@ -131,6 +132,7 @@ export function apply(ctx, config) {
         quotaSwitchThreshold: config.quotaSwitchThreshold,
         displayName: config.displayName,
         modelDisplayNames: config.modelDisplayNames,
+        mirrorNativeSteps: config.mirrorNativeSteps,
     };
     // Every account runs the CLI under its own `$HOME`, which is what keeps its
     // credential store separate; callers pass that overlay, and an omitted
@@ -250,7 +252,31 @@ export function apply(ctx, config) {
         const offAdapter = ctx.llm.registerAdapter([config.provider], adapter);
         if (typeof offAdapter === 'function')
             yield offAdapter;
+        const offSessionEvent = ctx.on?.('session/event', (session, event) => {
+            const sessionId = session?.id ?? session?.header?.id;
+            if (typeof sessionId !== 'string' || sessionId.length === 0)
+                return;
+            if (event?.type === 'agent/inbox/spliced') {
+                const data = event.data;
+                if (data?.target === 'next-step' && Array.isArray(data.inserted) && data.inserted.length > 0) {
+                    runtime.notifyNextStepInput(sessionId, data.inserted);
+                }
+            }
+            else if (event?.type === 'turn/end') {
+                runtime.notifyTurnEnded(sessionId);
+            }
+        });
+        if (typeof offSessionEvent === 'function')
+            yield offSessionEvent;
     }, 'antigravity-acp: runtime');
+    ctx.inject(['tools'], (toolsCtx) => {
+        const tools = toolsCtx.get('tools');
+        if (typeof tools?.include !== 'function')
+            return;
+        const mirrorTool = createNativeMirrorTool((callId, args, signal) => runtime.executeNativeMirrorTool(callId, args, signal));
+        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => current(config.mirrorNativeSteps) !== false);
+        toolsCtx.effect(() => tools.include(mirrorRegistry), 'antigravity-acp: native mirror tool');
+    });
     ctx.inject(['settings'], (settingsCtx) => {
         const settings = settingsCtx.get('settings');
         if (typeof settings?.configure === 'function') {

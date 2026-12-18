@@ -13,6 +13,7 @@
 import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from "./history.js";
 import { labeled } from "./labels.js";
+import { NATIVE_MIRROR_TOOL_NAME, NATIVE_WAIT_TOOL_NAME } from "./native-mirror.js";
 import { AsyncQueue, deferred } from "./util.js";
 export { CALL_TOOL_NAME };
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
@@ -274,15 +275,35 @@ export function isReanswerFailure(error) {
     const code = error?.code;
     return code === 'DEGRADED_ROUTE' || code === 'DEGRADED_ROUTE_EXHAUSTED';
 }
+/** Terminal `tool_call_update.status` values indicating a native built-in tool finished. */
+const TERMINAL_TOOL_STATUSES = new Set([
+    'completed',
+    'failed',
+    'refused',
+    'cancelled',
+    'canceled',
+    'error',
+]);
 /** One running ACP prompt turn. */
 export class AcpTurn {
     turnTag;
     nativeMode;
+    mirrorNativeTools;
     events = new AsyncQueue();
     /** Calls handed to DSH whose results have not arrived yet. */
     pendingCalls = new Map();
     /** Calls the agent issued during this turn. */
     calls = new Map();
+    /** Mirrored native built-in / background-wait calls handed to DSH for the current step. */
+    pendingMirrorCalls = new Map();
+    /** All mirrored native calls issued in this turn, keyed by DSH `ToolCallId`. */
+    mirrorCalls = new Map();
+    /** Mirrored native calls keyed by ACP `toolCallId` for completion updates. */
+    nativeMirrorByAcpId = new Map();
+    /** Currently active `wait_background` mirror call waiting for new ACP activity or a user steer. */
+    activeBackgroundWait;
+    /** Invoked when a background subagent/workflow native tool is observed on ACP. */
+    onBackgroundSubagent;
     /** DSH steps this turn has ended with `tool-calls`. */
     toolSteps = 0;
     /** Long-decode continuations sent in this turn. */
@@ -301,6 +322,23 @@ export class AcpTurn {
     relaying = false;
     /** The turn produced visible text or a tool call. */
     produced = false;
+    /** Whether any step of this ACP turn already streamed reasoning (`thought`). */
+    sawThought = false;
+    /** Prompt generation bound to this turn's currently active `session/prompt` RPC. */
+    promptGen = 0;
+    /**
+     * True once this turn is yielding cleanly to a DSH `next-step` steer/inject
+     * (either via concurrent `session/prompt` handoff or tool-boundary `session/cancel`).
+     */
+    steerHandedOff = false;
+    /** True when concurrent `session/prompt` failed and we are waiting for in-flight native tools to finish before `session/cancel`. */
+    steerCancelPending = false;
+    /** Native built-in (non-MCP) toolCallIds currently executing inside `agy`. */
+    inFlightNativeTools = new Set();
+    /** Timestamp (`Date.now()`) of the latest visible prose chunk since the most recent native tool call (`0` = none). */
+    lastVisibleTextAt = 0;
+    /** Invoked when `inFlightNativeTools` drains back to empty. */
+    onNativeToolSettled;
     /** Agent-side transport retry notices dropped from the output. */
     retryNotices = 0;
     /** Terminal transport or overload failure reported as message text by agy. */
@@ -324,11 +362,103 @@ export class AcpTurn {
     nextCall = 0;
     /**
      * @param turnTag - unique per-turn hex tag used in synthesized call ids (`agy_<turnTag>_<n>`).
-     * @param nativeMode - whether to emit concise `[agy]` reasoning traces for built-in tool calls.
+     * @param nativeMode - whether to observe/trace built-in tool calls in `native` mode.
+     * @param mirrorNativeTools - whether to mirror built-in tool calls as independent DSH `agy_native` steps.
      */
-    constructor(turnTag, nativeMode = false) {
+    constructor(turnTag, nativeMode = false, mirrorNativeTools = false) {
         this.turnTag = turnTag;
         this.nativeMode = nativeMode;
+        this.mirrorNativeTools = mirrorNativeTools;
+    }
+    /** Resolve one mirrored native tool call once. */
+    resolveMirrorCall(call, output) {
+        if (call.settled)
+            return;
+        call.settled = true;
+        if (this.activeBackgroundWait === call)
+            this.activeBackgroundWait = undefined;
+        call.result.resolve(output);
+    }
+    /** Wake an active `wait_background` mirror call when new ACP activity or completion arrives. */
+    wakeBackgroundWait(status, summary) {
+        const waitCall = this.activeBackgroundWait;
+        if (waitCall === undefined || waitCall.settled)
+            return;
+        this.resolveMirrorCall(waitCall, { tool: waitCall.tool, status, summary });
+    }
+    /** Resolve every still-open mirror call (e.g. on turn end or abandonment). */
+    resolveAllMirrorCalls(status, summary) {
+        for (const call of this.mirrorCalls.values()) {
+            if (!call.settled) {
+                this.resolveMirrorCall(call, { tool: call.tool, status, summary });
+            }
+        }
+    }
+    /**
+     * Release any pending mirror calls when a foreground user steer arrives while
+     * DSH is executing `agy_native`, so DSH immediately advances to the next step.
+     */
+    yieldPendingMirrorCallsForSteer() {
+        if (this.pendingMirrorCalls.size === 0)
+            return false;
+        for (const call of this.pendingMirrorCalls.values()) {
+            if (!call.settled) {
+                this.resolveMirrorCall(call, {
+                    tool: call.tool,
+                    status: call.isBackgroundWait === true ? 'yielded' : 'running',
+                    summary: call.isBackgroundWait === true
+                        ? 'User interjection received; advancing to next step.'
+                        : `Native tool ${call.tool} is still running in background; yielding for user interjection.`,
+                });
+            }
+        }
+        return true;
+    }
+    /** Create a synthetic `wait_background` mirror call to commit visible prose during a subagent wait. */
+    createBackgroundWaitCall(detail) {
+        const seq = ++this.nextCall;
+        const acpToolCallId = `wait_${this.turnTag}_${seq}`;
+        const args = {
+            tool: NATIVE_WAIT_TOOL_NAME,
+            detail,
+            acpCallId: acpToolCallId,
+            kind: 'other',
+        };
+        const call = {
+            id: ToolCallId(`agy_${this.turnTag}_${seq}`),
+            acpToolCallId,
+            tool: NATIVE_WAIT_TOOL_NAME,
+            detail,
+            kind: 'other',
+            argumentsJson: JSON.stringify(args),
+            isBackgroundWait: true,
+            result: deferred(),
+            settled: false,
+        };
+        this.mirrorCalls.set(call.id, call);
+        this.activeBackgroundWait = call;
+        return call;
+    }
+    /** Record prompt completion and release any waiting mirror calls so DSH never hangs. */
+    pushDone(result) {
+        this.resolveAllMirrorCalls('completed', 'Background task completed.');
+        this.events.push({ kind: 'done', result });
+    }
+    /** Record a prompt error and release any waiting mirror calls. */
+    pushError(error) {
+        this.resolveAllMirrorCalls('failed', error.message);
+        this.events.push({ kind: 'error', error });
+    }
+    /**
+     * Carry over still-running native built-in tool tracking and already-traced ids
+     * from the preceding turn when handing off mid-turn via concurrent `session/prompt`.
+     * @param previous - the turn handing off to this turn.
+     */
+    inheritNativeStateFrom(previous) {
+        for (const id of previous.inFlightNativeTools)
+            this.inFlightNativeTools.add(id);
+        for (const id of previous.tracedToolCallIds)
+            this.tracedToolCallIds.add(id);
     }
     /**
      * Record one batch of per-step model usage read from the local session DB.
@@ -412,6 +542,7 @@ export class AcpTurn {
      * @returns the parked call.
      */
     park(name, args) {
+        this.wakeBackgroundWait('resumed', 'Background task initiated a tool call.');
         const held = this.recoverNoticeHold();
         if (held.length > 0 && !this.relaying)
             this.events.push({ kind: 'text', text: held });
@@ -435,10 +566,13 @@ export class AcpTurn {
     onUpdate(update) {
         const text = update.content?.type === 'text' ? update.content.text ?? '' : '';
         if (update.sessionUpdate === 'agent_message_chunk' && text.length > 0) {
+            this.wakeBackgroundWait('resumed', 'Background task reported new progress.');
             this.consumeMessage(text);
             return;
         }
         if (update.sessionUpdate === 'agent_thought_chunk') {
+            if (text.length > 0)
+                this.wakeBackgroundWait('resumed', 'Background task reported new progress.');
             const held = this.recoverNoticeHold();
             if (held.length > 0 && !this.relaying)
                 this.events.push({ kind: 'text', text: held });
@@ -450,15 +584,72 @@ export class AcpTurn {
             && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
             && typeof update.toolCallId === 'string'
             && update.toolCallId.length > 0
-            && !this.tracedToolCallIds.has(update.toolCallId)) {
-            const summary = summarizeNativeBuiltinToolUpdate(update);
-            if (summary !== undefined) {
-                this.tracedToolCallIds.add(update.toolCallId);
-                const held = this.recoverNoticeHold();
-                if (held.length > 0 && !this.relaying)
-                    this.events.push({ kind: 'text', text: held });
-                if (!this.relaying)
-                    this.events.push({ kind: 'thought', text: `\n[agy] ${summary}\n` });
+            && !isMcpToolUpdate(update)) {
+            const status = typeof update.status === 'string' ? update.status.toLowerCase() : undefined;
+            const isTerminal = status !== undefined && TERMINAL_TOOL_STATUSES.has(status);
+            const wasBusy = this.inFlightNativeTools.size > 0;
+            if (isTerminal) {
+                this.inFlightNativeTools.delete(update.toolCallId);
+                if (wasBusy && this.inFlightNativeTools.size === 0) {
+                    this.onNativeToolSettled?.();
+                }
+                const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId);
+                if (existingMirror !== undefined) {
+                    this.resolveMirrorCall(existingMirror, {
+                        tool: existingMirror.tool,
+                        status,
+                        summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, status),
+                    });
+                }
+            }
+            else {
+                this.inFlightNativeTools.add(update.toolCallId);
+                this.lastVisibleTextAt = 0;
+            }
+            if (!this.tracedToolCallIds.has(update.toolCallId)) {
+                const desc = describeNativeBuiltinToolUpdate(update);
+                if (desc !== undefined) {
+                    this.tracedToolCallIds.add(update.toolCallId);
+                    this.wakeBackgroundWait('resumed', `Background task invoked ${desc.tool}.`);
+                    if (isBackgroundSubagentTool(desc.tool, desc.title)) {
+                        this.onBackgroundSubagent?.();
+                    }
+                    const held = this.recoverNoticeHold();
+                    if (held.length > 0 && !this.relaying)
+                        this.events.push({ kind: 'text', text: held });
+                    if (this.mirrorNativeTools) {
+                        const args = {
+                            tool: desc.tool,
+                            ...(desc.detail !== undefined ? { detail: desc.detail } : {}),
+                            acpCallId: update.toolCallId,
+                            ...(desc.kind !== undefined ? { kind: desc.kind } : {}),
+                        };
+                        const mirror = {
+                            id: ToolCallId(`agy_${this.turnTag}_${++this.nextCall}`),
+                            acpToolCallId: update.toolCallId,
+                            tool: desc.tool,
+                            ...(desc.detail !== undefined ? { detail: desc.detail } : {}),
+                            ...(desc.kind !== undefined ? { kind: desc.kind } : {}),
+                            argumentsJson: JSON.stringify(args),
+                            result: deferred(),
+                            settled: false,
+                        };
+                        this.mirrorCalls.set(mirror.id, mirror);
+                        this.nativeMirrorByAcpId.set(update.toolCallId, mirror);
+                        if (isTerminal) {
+                            this.resolveMirrorCall(mirror, {
+                                tool: desc.tool,
+                                status,
+                                summary: formatNativeToolResultSummary(desc.tool, desc.detail, status),
+                            });
+                        }
+                        if (!this.relaying)
+                            this.events.push({ kind: 'native-tool', call: mirror });
+                    }
+                    else if (!this.relaying) {
+                        this.events.push({ kind: 'thought', text: `\n[agy] ${desc.summary}\n` });
+                    }
+                }
             }
         }
     }
@@ -490,6 +681,8 @@ export class AcpTurn {
             this.agentFailure = undefined;
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
+            if (!this.relaying)
+                this.lastVisibleTextAt = Date.now();
         }
         if (!this.relaying)
             this.events.push({ kind: 'text', text: combined });
@@ -521,6 +714,8 @@ export class AcpTurn {
             this.agentFailure = undefined;
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
+            if (!this.relaying)
+                this.lastVisibleTextAt = Date.now();
         }
         return this.relaying ? '' : held;
     }
@@ -533,42 +728,78 @@ export class AcpTurn {
             call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true });
         }
         this.pendingCalls.clear();
+        this.resolveAllMirrorCalls('cancelled', reason);
+        this.pendingMirrorCalls.clear();
     }
 }
-function summarizeNativeBuiltinToolUpdate(update) {
+function isMcpToolUpdate(update) {
     const meta = update._meta;
     const mcpServer = update.mcpServerName ?? meta?.mcpServerName ?? meta?.serverName ?? meta?.server;
     if (typeof mcpServer === 'string' && mcpServer.length > 0)
-        return undefined;
+        return true;
     if (typeof update.mcpToolName === 'string' && update.mcpToolName.length > 0)
-        return undefined;
+        return true;
     if (typeof meta?.mcpToolName === 'string' && meta?.mcpToolName.length > 0)
-        return undefined;
+        return true;
     const rawName = typeof update.name === 'string' && update.name.trim().length > 0
         ? update.name.trim()
         : (typeof meta?.name === 'string' && meta.name.trim().length > 0 ? meta.name.trim() : '');
     const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : '';
-    if (rawName.startsWith('mcp_') || rawTitle.startsWith('mcp_'))
+    if (rawName === 'call_mcp_tool' || rawTitle.startsWith('MCP Tool '))
+        return true;
+    return rawName.startsWith('mcp_') || rawTitle.startsWith('mcp_');
+}
+function isBackgroundSubagentTool(toolName, title) {
+    const lower = toolName.toLowerCase();
+    if (lower === 'manage_subagents' || lower === 'manage_task')
+        return false;
+    if (lower === 'invoke_subagent' || lower === 'run_workflow' || lower === 'schedule')
+        return true;
+    return /\b(?:invoke_subagent|run_workflow)\b/i.test(title);
+}
+function formatNativeToolResultSummary(tool, detail, status) {
+    const target = detail !== undefined && detail.length > 0 ? ` (${detail})` : '';
+    return `${tool}${target}: ${status}`;
+}
+function describeNativeBuiltinToolUpdate(update) {
+    if (isMcpToolUpdate(update))
         return undefined;
+    const meta = update._meta;
+    const rawName = typeof update.name === 'string' && update.name.trim().length > 0
+        ? update.name.trim()
+        : (typeof meta?.name === 'string' && meta.name.trim().length > 0 ? meta.name.trim() : '');
+    const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : '';
     let detail = '';
     if (Array.isArray(update.locations) && typeof update.locations[0]?.path === 'string') {
         detail = update.locations[0].path.trim();
     }
     else if (update.rawInput !== null && typeof update.rawInput === 'object' && !Array.isArray(update.rawInput)) {
         const rec = update.rawInput;
-        const candidate = rec.Path ?? rec.path ?? rec.CommandLine ?? rec.command ?? rec.query;
+        const candidate = rec.Path ?? rec.path ?? rec.CommandLine ?? rec.command ?? rec.query ?? rec.Role ?? rec.TypeName;
         if (typeof candidate === 'string')
             detail = candidate.replace(/\s+/gu, ' ').trim();
     }
     if (detail.length > 100)
         detail = `${detail.slice(0, 99)}…`;
+    const kind = typeof update.kind === 'string' && update.kind.length > 0 ? update.kind : undefined;
     const head = rawTitle.length > 0
         ? (rawName.length > 0 && rawTitle !== rawName && !rawTitle.includes(rawName) ? `${rawName}: ${rawTitle}` : rawTitle)
-        : (rawName.length > 0 ? rawName : (typeof update.kind === 'string' && update.kind.length > 0 && update.kind !== 'other' ? update.kind : ''));
+        : (rawName.length > 0 ? rawName : (kind !== undefined && kind !== 'other' ? kind : ''));
     if (head.length === 0)
         return undefined;
     const full = detail.length > 0 && !head.includes(detail) ? `${head} (${detail})` : head;
-    return full.length > 160 ? `${full.slice(0, 159)}…` : full;
+    const summary = full.length > 160 ? `${full.slice(0, 159)}…` : full;
+    const tool = rawName.length > 0 ? rawName : (rawTitle.length > 0 ? rawTitle : (kind ?? 'builtin'));
+    const effectiveDetail = detail.length > 0
+        ? detail
+        : (rawTitle.length > 0 && rawTitle !== tool ? rawTitle : undefined);
+    return {
+        tool,
+        title: rawTitle,
+        ...(effectiveDetail !== undefined ? { detail: effectiveDetail.length > 140 ? `${effectiveDetail.slice(0, 139)}…` : effectiveDetail } : {}),
+        ...(kind !== undefined ? { kind } : {}),
+        summary,
+    };
 }
 /**
  * Map one completed prompt or step sample to DSH token usage. When a single
@@ -634,6 +865,7 @@ export async function* pumpStep(turn, host, signal) {
     let sawStepThought = false;
     let heldZeroThoughtText = '';
     let emittedVisibleText = false;
+    const holdZeroThought = host.holdZeroThoughtText === true && !(turn.mirrorNativeTools && turn.sawThought);
     const flushHeldText = function* () {
         if (heldZeroThoughtText.length === 0)
             return;
@@ -644,19 +876,61 @@ export async function* pumpStep(turn, host, signal) {
         yield* append('text', text);
     };
     for (;;) {
-        const ready = await turn.events.wait(signal);
+        const hasVisibleOrHeldText = emittedVisibleText || heldZeroThoughtText.length > 0;
+        const quietCommitMs = (turn.mirrorNativeTools
+            && hasVisibleOrHeldText
+            && turn.inFlightNativeTools.size === 0
+            && turn.pendingCalls.size === 0
+            && !turn.steerHandedOff
+            && host.shouldCommitBackgroundWait?.() === true
+            && host.backgroundQuietCommitMs !== undefined
+            && host.backgroundQuietCommitMs > 0) ? host.backgroundQuietCommitMs : undefined;
+        const ready = await turn.events.wait(signal, quietCommitMs);
         if (!ready) {
-            host.cancel();
-            turn.abandon('The harness cancelled this request.');
-            heldZeroThoughtText = '';
+            if (signal?.aborted === true || quietCommitMs === undefined) {
+                host.cancel();
+                turn.abandon('The harness cancelled this request.');
+                heldZeroThoughtText = '';
+                yield* close();
+                yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
+                return;
+            }
+            const held = turn.recoverNoticeHold();
+            if (held.length > 0) {
+                yield* flushHeldText();
+                turn.produced = true;
+                emittedVisibleText = true;
+                yield* append('text', held);
+                continue;
+            }
+            if (turn.inFlightNativeTools.size > 0
+                || turn.pendingCalls.size > 0
+                || turn.steerHandedOff
+                || host.shouldCommitBackgroundWait?.() !== true) {
+                continue;
+            }
+            yield* flushHeldText();
             yield* close();
-            yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
+            const waitCall = turn.createBackgroundWaitCall('Waiting for background subagent completion or incoming interjection');
+            turn.pendingMirrorCalls.set(waitCall.id, waitCall);
+            const blockIndex = index++;
+            yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' };
+            yield { type: 'tool-call-delta', index: blockIndex, id: waitCall.id, name: NATIVE_MIRROR_TOOL_NAME, argumentsDelta: waitCall.argumentsJson };
+            yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: waitCall.id, name: NATIVE_MIRROR_TOOL_NAME, arguments: waitCall.argumentsJson } };
+            const stepSample = await host.consumeStepUsage?.({ final: false });
+            if (stepSample !== undefined) {
+                const usage = toTokenUsage(stepSample.usage, stepSample.calls, stepSample.decodeMs);
+                if (usage !== undefined)
+                    yield { type: 'usage', usage };
+            }
+            turn.toolSteps++;
+            yield { type: 'finish', reason: { kind: 'tool-calls' } };
             return;
         }
         if (turn.events.peek()?.kind !== 'text') {
             const held = turn.recoverNoticeHold();
             if (held.length > 0) {
-                if (host.holdZeroThoughtText === true && !sawStepThought && !emittedVisibleText) {
+                if (holdZeroThought && !sawStepThought && !emittedVisibleText) {
                     heldZeroThoughtText += held;
                 }
                 else {
@@ -670,11 +944,12 @@ export async function* pumpStep(turn, host, signal) {
         switch (event.kind) {
             case 'thought':
                 sawStepThought = true;
+                turn.sawThought = true;
                 yield* flushHeldText();
                 yield* append('reasoning', event.text);
                 break;
             case 'text':
-                if (host.holdZeroThoughtText === true && !sawStepThought && !emittedVisibleText) {
+                if (holdZeroThought && !sawStepThought && !emittedVisibleText) {
                     heldZeroThoughtText += event.text;
                 }
                 else {
@@ -683,25 +958,37 @@ export async function* pumpStep(turn, host, signal) {
                     yield* append('text', event.text);
                 }
                 break;
-            case 'park': {
+            case 'park':
+            case 'native-tool': {
                 yield* flushHeldText();
                 turn.produced = true;
                 yield* close();
-                const batch = [event.call];
-                // Parallel calls of one model response arrive within a short window.
+                const batch = [event];
+                // Parallel calls of one model response arrive within a short window;
+                // stop immediately if a thought/text/done event marks the next step.
                 while (await turn.events.wait(signal, host.parkSettleMs)) {
                     const next = turn.events.peek();
-                    if (next?.kind !== 'park')
+                    if (next?.kind !== 'park' && next?.kind !== 'native-tool')
                         break;
                     turn.events.shift();
-                    batch.push(next.call);
+                    batch.push(next);
                 }
-                for (const call of batch) {
+                for (const item of batch) {
                     const blockIndex = index++;
-                    turn.pendingCalls.set(call.id, call);
-                    yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' };
-                    yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: call.name, argumentsDelta: call.argumentsJson };
-                    yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: call.id, name: call.name, arguments: call.argumentsJson } };
+                    if (item.kind === 'park') {
+                        const call = item.call;
+                        turn.pendingCalls.set(call.id, call);
+                        yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' };
+                        yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: call.name, argumentsDelta: call.argumentsJson };
+                        yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: call.id, name: call.name, arguments: call.argumentsJson } };
+                    }
+                    else {
+                        const call = item.call;
+                        turn.pendingMirrorCalls.set(call.id, call);
+                        yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' };
+                        yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: NATIVE_MIRROR_TOOL_NAME, argumentsDelta: call.argumentsJson };
+                        yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: call.id, name: NATIVE_MIRROR_TOOL_NAME, arguments: call.argumentsJson } };
+                    }
                 }
                 const stepSample = await host.consumeStepUsage?.({ final: false });
                 if (stepSample !== undefined) {
@@ -721,13 +1008,14 @@ export async function* pumpStep(turn, host, signal) {
                     throw turn.agentFailure;
                 }
                 const stop = event.result.stopReason;
-                if (stop === 'max_tokens' && turn.continuations < host.maxContinuations) {
+                const steerYield = turn.steerHandedOff && signal?.aborted !== true;
+                if (!steerYield && stop === 'max_tokens' && turn.continuations < host.maxContinuations) {
                     yield* flushHeldText();
                     turn.continuations++;
                     void host.continuePrompt().then(result => turn.events.push({ kind: 'done', result }), (error) => turn.events.push({ kind: 'error', error: error instanceof Error ? error : new Error(String(error)) }));
                     break;
                 }
-                if (stop === 'end_turn' && turn.pendingNativeDenials.length > 0) {
+                if (!steerYield && stop === 'end_turn' && turn.pendingNativeDenials.length > 0) {
                     const denials = turn.pendingNativeDenials.splice(0);
                     const maxPermCont = host.maxPermissionContinuations ?? MAX_PERMISSION_CONTINUATIONS;
                     if (host.continueAfterPermissionDenial !== undefined && turn.permissionContinuations < maxPermCont) {
@@ -737,7 +1025,7 @@ export async function* pumpStep(turn, host, signal) {
                         break;
                     }
                 }
-                if (stop === 'end_turn' && host.verifyEndTurn !== undefined) {
+                if (!steerYield && stop === 'end_turn' && host.verifyEndTurn !== undefined) {
                     const hadZeroThoughtHold = !sawStepThought && heldZeroThoughtText.length > 0 && !emittedVisibleText;
                     if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
                         // The degraded answer is discarded: held text never reaches the
@@ -750,7 +1038,7 @@ export async function* pumpStep(turn, host, signal) {
                     }
                 }
                 yield* flushHeldText();
-                if (stop === 'end_turn' && !turn.produced && turn.lastNativeDenial !== undefined) {
+                if (!steerYield && stop === 'end_turn' && !turn.produced && turn.lastNativeDenial !== undefined) {
                     const d = turn.lastNativeDenial;
                     const fallback = `Operation refused by DSH sandbox policy (${d.sandboxMode}): ${d.tool} (${d.reason}).`;
                     turn.produced = true;
@@ -761,7 +1049,7 @@ export async function* pumpStep(turn, host, signal) {
                 yield* close();
                 const calls = turn.toolSteps + turn.continuations + turn.permissionContinuations + 1;
                 host.recordUsage(event.result.usage, calls);
-                const finalSample = await host.consumeStepUsage?.({ final: true });
+                const finalSample = await host.consumeStepUsage?.({ final: !steerYield });
                 let usage;
                 if (finalSample !== undefined) {
                     usage = toTokenUsage(finalSample.usage, finalSample.calls, finalSample.decodeMs);
@@ -789,6 +1077,10 @@ export async function* pumpStep(turn, host, signal) {
                 }
                 if (usage !== undefined)
                     yield { type: 'usage', usage };
+                if (steerYield && (stop === 'end_turn' || stop === 'cancelled')) {
+                    yield { type: 'finish', reason: { kind: 'stop' } };
+                    return;
+                }
                 if (stop === 'end_turn' && !turn.produced && turn.lastMcpDenial !== undefined) {
                     const d = turn.lastMcpDenial;
                     throw LlmError.fromFailure({
