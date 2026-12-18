@@ -23,7 +23,7 @@ import { AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNati
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
 import { McpBridge } from "./mcp-bridge.js";
-import { hasNativeMirrorTool } from "./native-mirror.js";
+import { hasNativeMirrorTool, NATIVE_MIRROR_TOOL_NAME } from "./native-mirror.js";
 import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota } from "./quota.js";
 import { RouteHealth } from "./route-health.js";
@@ -2305,7 +2305,9 @@ export class AntigravityRuntime {
                     const claimed = incomingById.get(id);
                     return claimed !== undefined && steerContentFingerprint(claimed) === hash;
                 });
-                const allSentClaimed = [...handoff.sentIds].every(id => incomingIds.has(id))
+                const hasRealMcpToolResult = incoming.some(m => m.role === 'tool' && !isMirroredToolResult(preparedMessages, m.toolCallId));
+                const allSentClaimed = !hasRealMcpToolResult
+                    && [...handoff.sentIds].every(id => incomingIds.has(id))
                     && [...handoff.sentFingerprints].every(fp => incomingFingerprints.has(fp))
                     && contentUnchanged;
                 if (incoming.length > 0 && allSentClaimed) {
@@ -2321,6 +2323,8 @@ export class AntigravityRuntime {
                     });
                     this.clearSteerTimer(conv);
                     const unsent = incoming.filter((m) => {
+                        if (m.role === 'tool')
+                            return false;
                         if (m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')) {
                             return false;
                         }
@@ -2400,8 +2404,16 @@ export class AntigravityRuntime {
                         }
                     }
                     if (!handoffStillValid) {
-                        // Turn/session ownership was torn down (e.g. `turn/end` or engine switch) during async prep:
-                        // abort this superseded request instead of falling through to normal session open on a stale proc.
+                        // If this request was aborted while it still owns `handoff.turn`, cancel and tear down
+                        // that turn cleanly instead of leaving an orphan prompt running; if ownership already
+                        // transferred to a newer turn/session, leave the new owner untouched.
+                        if (Boolean(options.signal?.aborted)
+                            && conv.turn === handoff.turn
+                            && conv.process === proc
+                            && conv.sessionId === handoffSessionId
+                            && !handoff.turn.abandoned) {
+                            this.dropTurn(conv, 'The harness cancelled this request.');
+                        }
                         yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
                         return;
                     }
@@ -2443,8 +2455,15 @@ export class AntigravityRuntime {
                 this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.');
             }
             else {
-                const resumeOutcome = await this.resumeAfterToolStep(conv, slot, preparedMessages, proc, tools, promptCloak, engineMode, mirrorEnabled);
+                const resumeOutcome = await this.resumeAfterToolStep(conv, slot, preparedMessages, proc, tools, promptCloak, engineMode, mirrorEnabled, options.signal);
                 if (resumeOutcome === 'resumed') {
+                    if (conv.reanswer.key !== key) {
+                        conv.reanswer.key = key;
+                        conv.reanswer.blocks = [];
+                        conv.reanswer.blocksAreReplay = false;
+                        conv.reanswer.awaiting = false;
+                        conv.reanswer.freshSession = false;
+                    }
                     yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) });
                     return;
                 }
@@ -3521,7 +3540,7 @@ export class AntigravityRuntime {
         if (conv.turn === turn)
             conv.turn = undefined;
     }
-    async resumeAfterToolStep(conv, slot, messages, proc, tools, promptCloak, engineMode, mirrorEnabled) {
+    async resumeAfterToolStep(conv, slot, messages, proc, tools, promptCloak, engineMode, mirrorEnabled, signal) {
         const turn = conv.turn;
         const sessionId = conv.sessionId;
         const expectedTotal = turn.pendingCalls.size + turn.pendingMirrorCalls.size;
@@ -3549,7 +3568,7 @@ export class AntigravityRuntime {
             return 'mismatch';
         turn.pendingMirrorCalls.clear();
         if (turn.pendingCalls.size > 0) {
-            return await this.deliverResults(conv, slot, messages, proc, tools, promptCloak, mcpResults, extras, mirrorEnabled);
+            return await this.deliverResults(conv, slot, messages, proc, tools, promptCloak, mcpResults, extras, mirrorEnabled, signal);
         }
         // Pure `agy_native` mirror step: `agy` already ran its built-in tool (or is
         // waiting on a background subagent). Filter out passive background context
@@ -3574,7 +3593,13 @@ export class AntigravityRuntime {
             const extraBlocks = steerExtras.length > 0
                 ? await inputPrompt(steerExtras, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
                 : [];
-            // Re-check liveness and ownership after async image resolution.
+            // Re-check abort, liveness, and ownership after async image resolution.
+            if (Boolean(signal?.aborted)) {
+                if (conv.turn === turn && conv.process === proc && conv.sessionId === sessionId && !turn.abandoned) {
+                    this.dropTurn(conv, 'The harness cancelled this request.');
+                }
+                return 'lost';
+            }
             if (this.disposed
                 || conv.turn !== turn
                 || conv.process !== proc
@@ -3585,9 +3610,13 @@ export class AntigravityRuntime {
                 return 'lost';
             }
             // If an MCP tool call parked on `turn` during async image reads, stay on `turn`
-            // so `pump()` hands that MCP call to DSH instead of abandoning approved work.
-            if (turn.hasUnsettledParkedCalls())
+            // so `pump()` hands that MCP call to DSH and defer steerExtras/toolDelta to `deliverResults`.
+            if (turn.hasUnsettledParkedCalls()) {
+                turn.deferredSteerExtras.push(...steerExtras);
+                if (toolDelta.length > 0)
+                    turn.deferredToolDeltas.push(toolDelta);
                 return 'resumed';
+            }
             if (toolDelta.length > 0)
                 extraBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` });
             if (extraBlocks.length === 0) {
@@ -3606,6 +3635,12 @@ export class AntigravityRuntime {
             // Previous ACP prompt already settled before Step N+1 attached; preserve any
             // buffered thought/text events from `turn` so visible prose is never dropped.
             await Promise.race([conv.promptSettled, delay(3_000)]);
+            if (Boolean(signal?.aborted)) {
+                if (conv.turn === turn && conv.process === proc && conv.sessionId === sessionId && !turn.abandoned) {
+                    this.dropTurn(conv, 'The harness cancelled this request.');
+                }
+                return 'lost';
+            }
             if (this.disposed
                 || conv.turn !== turn
                 || conv.process !== proc
@@ -3614,8 +3649,12 @@ export class AntigravityRuntime {
                 || conv.steerHandoff !== undefined) {
                 return 'lost';
             }
-            if (turn.hasUnsettledParkedCalls())
+            if (turn.hasUnsettledParkedCalls()) {
+                turn.deferredSteerExtras.push(...steerExtras);
+                if (toolDelta.length > 0)
+                    turn.deferredToolDeltas.push(toolDelta);
                 return 'resumed';
+            }
             const turn2 = this.newTurn(conv, messages, engineMode, mirrorEnabled);
             turn2.inheritNativeStateFrom(turn);
             for (const ev of turn.drainBufferedVisibleEvents())
@@ -3640,7 +3679,7 @@ export class AntigravityRuntime {
             }
         }
     }
-    async deliverResults(conv, slot, messages, proc, tools, promptCloak, prematchedResults, prematchedExtras, mirrorEnabled = false) {
+    async deliverResults(conv, slot, messages, proc, tools, promptCloak, prematchedResults, prematchedExtras, mirrorEnabled = false, signal) {
         const turn = conv.turn;
         const sessionId = conv.sessionId;
         let results = prematchedResults;
@@ -3660,7 +3699,18 @@ export class AntigravityRuntime {
             if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
                 return 'mismatch';
         }
-        const nonPureExtras = extras.filter(m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')));
+        const deferredExtras = [...turn.deferredSteerExtras];
+        const deferredDeltas = [...turn.deferredToolDeltas];
+        const freshNonPure = extras.filter(m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')));
+        const seenExtraKeys = new Set();
+        const nonPureExtras = [];
+        for (const m of [...deferredExtras, ...freshNonPure]) {
+            const k = steerMessageFingerprint(m);
+            if (seenExtraKeys.has(k))
+                continue;
+            seenExtraKeys.add(k);
+            nonPureExtras.push(m);
+        }
         const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : '';
         const extraImages = [];
         const unavailableImageNotes = [];
@@ -3687,7 +3737,13 @@ export class AntigravityRuntime {
                 }
             }
         }
-        // Re-check ownership after async image reads before mutating tool delta, pendingCalls, or conv.turn.
+        // Re-check abort and ownership after async image reads before mutating tool delta, pendingCalls, or conv.turn.
+        if (Boolean(signal?.aborted)) {
+            if (conv.turn === turn && conv.process === proc && conv.sessionId === sessionId && !turn.abandoned) {
+                this.dropTurn(conv, 'The harness cancelled this request.');
+            }
+            return 'lost';
+        }
         if (this.disposed
             || conv.turn !== turn
             || conv.process !== proc
@@ -3696,9 +3752,11 @@ export class AntigravityRuntime {
             return 'lost';
         }
         const toolDelta = consumeToolDelta(conv, tools);
-        const suffix = [toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n');
+        const suffix = [...deferredDeltas, toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n');
         const pending = [...turn.pendingCalls.values()];
         turn.pendingCalls.clear();
+        turn.deferredSteerExtras.length = 0;
+        turn.deferredToolDeltas.length = 0;
         if (turn.finished || !this.isTurnLive(turn)) {
             const transcript = renderTranscript(pending.map(call => results.get(call.id)), promptCloak);
             conv.reportedToolCalls.clear();
@@ -3750,7 +3808,13 @@ export class AntigravityRuntime {
                     items.push({ type: 'text', text: block.text });
             }
             else if (block.type === 'image' && block.offloaded !== true && this.host.canReadImages()) {
-                const image = await this.host.readImage(block);
+                let image;
+                try {
+                    image = await this.host.readImage(block);
+                }
+                catch (error) {
+                    this.host.log.warn(`antigravity-acp: failed to read tool result image ${block.attachment.attachmentId}: ${error instanceof Error ? error.message : String(error)}`);
+                }
                 if (image !== undefined)
                     items.push({ type: 'image', data: image.data, mimeType: image.mimeType });
                 else
@@ -3951,11 +4015,11 @@ export class AntigravityRuntime {
         finally {
             unlock();
         }
-        if (verdict?.degraded !== true)
-            return undefined;
-        if (signal.aborted || conv.turn !== turn || turn.abandoned) {
+        if (signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
             return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
         }
+        if (verdict?.degraded !== true)
+            return undefined;
         // Speed, cache-granularity, and thinking-depth signals are evidence about the
         // route, not about this tool call: outside the intervention level, or once the
         // user turn's re-answer budget is spent, the call goes to the harness, whose own
@@ -4062,6 +4126,9 @@ export class AntigravityRuntime {
             const gated = await this.evaluateToolGate(conv, turn, request.signal);
             if (gated !== undefined)
                 return gated;
+            if (request.signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
+                return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+            }
             const call = turn.park(targetName, targetArgs);
             return this.awaitCall(turn, call, request.signal);
         }
@@ -4071,6 +4138,9 @@ export class AntigravityRuntime {
         const gated = await this.evaluateToolGate(conv, turn, request.signal);
         if (gated !== undefined)
             return gated;
+        if (request.signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
+            return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+        }
         const call = turn.park(request.name, request.arguments);
         return this.awaitCall(turn, call, request.signal);
     }
@@ -4490,6 +4560,18 @@ function buildWritableRoots(effectiveCwd, sessionContext) {
 }
 function messageIds(messages) {
     return messages.map(m => m.id ?? '');
+}
+function isMirroredToolResult(messages, toolCallId) {
+    for (const m of messages) {
+        if (m.role !== 'assistant')
+            continue;
+        for (const block of m.content) {
+            if (block.type === 'tool-call' && block.id === toolCallId && block.name === NATIVE_MIRROR_TOOL_NAME) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 function steerContentFingerprint(message) {
     const blocks = Array.isArray(message.content)

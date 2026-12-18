@@ -306,6 +306,10 @@ export class AcpTurn {
     onBackgroundSubagent;
     /** ACP toolCallIds of `invoke_subagent` / `run_workflow` calls that have started and not failed. */
     backgroundSubagentCallIds = new Set();
+    /** Claimed steer messages deferred when an MCP call parked during mirror-step image reads; flushed on MCP delivery. */
+    deferredSteerExtras = [];
+    /** Tool-delta notices deferred alongside {@link deferredSteerExtras} until MCP delivery settles. */
+    deferredToolDeltas = [];
     /** DSH steps this turn has ended with `tool-calls`. */
     toolSteps = 0;
     /** Long-decode continuations sent in this turn. */
@@ -519,6 +523,9 @@ export class AcpTurn {
             this.mcpToolCallIds.add(id);
         for (const id of previous.tracedToolCallIds)
             this.tracedToolCallIds.add(id);
+        this.backgroundSubagentCallIds.clear();
+        for (const id of previous.backgroundSubagentCallIds)
+            this.backgroundSubagentCallIds.add(id);
     }
     /**
      * Record one batch of per-step model usage read from the local session DB.
@@ -827,6 +834,8 @@ export class AcpTurn {
             call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true });
         }
         this.abandoned = true;
+        this.deferredSteerExtras.length = 0;
+        this.deferredToolDeltas.length = 0;
         this.pendingCalls.clear();
         this.unsettledParkedIds.clear();
         this.resolveAllMirrorCalls('cancelled', reason);
@@ -1108,6 +1117,11 @@ export async function* pumpStep(turn, host, signal) {
                 break;
             case 'park':
             case 'native-tool': {
+                // When this turn is already yielding mid-turn to a pre-dispatched steer handoff,
+                // skip emitting synthetic `agy_native` calls so Step 1 yields cleanly with `stop`
+                // instead of leaking a synthetic mirror tool result into Step 2's handoff batch.
+                if (event.kind === 'native-tool' && turn.steerHandedOff)
+                    break;
                 yield* flushHeldText();
                 turn.produced = true;
                 yield* close();
@@ -1119,6 +1133,8 @@ export async function* pumpStep(turn, host, signal) {
                     if (next?.kind !== 'park' && next?.kind !== 'native-tool')
                         break;
                     turn.events.shift();
+                    if (next.kind === 'native-tool' && turn.steerHandedOff)
+                        continue;
                     batch.push(next);
                 }
                 // Register the full batch before yielding any block so a steer arriving
