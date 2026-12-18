@@ -40,9 +40,9 @@ export async function indexSession(store, ledger, id, { signal, pageSize = 256, 
     }
     const cursor = ledger.getCursor(meta.id)
     let expected = cursor?.next ?? 0
-    // Only legacy sessions with provisional settlements could have duplicate
-    // attempts. Re-fold those once if the original session still exists.
-    let reset = cursor?.state?.v === 1 && ledger.hasAttempts(meta.id)
+    // A malformed final sample could leave either a missing row or an older
+    // provisional attempt. Repair affected old cursors once, even if the tail matches.
+    let reset = [1, 2].includes(cursor?.state?.v) && ledger.needsUsageReplay(meta.id)
     let buffered, position = 0
     const read = async (start, length = pageSize) => (await handle.read(start, jsonl ? undefined : length, { signal })).events
     if (cursor && !reset) {

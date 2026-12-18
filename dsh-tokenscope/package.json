@@ -1,6 +1,6 @@
 {
   "name": "dsh-tokenscope",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Local DeepSeek Harness usage analytics with a calendar, model grouping and provider-specific USD estimates.",
   "author": "lili-luo",
   "license": "MIT",

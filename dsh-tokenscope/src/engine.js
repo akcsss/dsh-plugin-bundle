@@ -4,7 +4,7 @@
  * Pure ESM, dependency-free, no compilation. Only the public DSH session event
  * shapes (host 0.2.3-alpha.4) are consumed:
  *   - assistant/message  : data.message.source {provider, model}, data.usage,
- *                          data.stream (last {type:'chunk', chunk:{type:'usage'}})
+ *                          data.stream (last valid usage chunk)
  *   - assistant/attempt  : same usage lookup (no message source),
  *                          data.stream (and data.usage if present)
  *   - compaction/summary : data.provider / data.model / data.usage
@@ -26,7 +26,7 @@
  * No message content, addresses, credentials, or raw event payloads are kept.
  */
 
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 const MAX_ROUTE_LENGTH = 128;
 const ROUTE_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+\-\[\]=,#]{0,127}$/;
 const ROUTE_BANNED_PARTS = [
@@ -119,21 +119,17 @@ function lastStreamUsage(stream) {
     if (!isRecord(record) || record.type !== 'chunk') continue;
     const chunk = record.chunk;
     if (!isRecord(chunk) || chunk.type !== 'usage') continue;
-    return chunk.usage;
+    const usage = normalizeUsage(chunk.usage);
+    if (usage !== null) return usage;
   }
   return null;
 }
 
-/** data.usage has priority; stream is consulted only when data.usage is absent. */
+/** A valid settlement wins. Otherwise look back for the newest usable stream sample. */
 function extractUsage(data, allowStream) {
   if (data === null) return null;
-  if (data.usage !== undefined && data.usage !== null) {
-    return normalizeUsage(data.usage);
-  }
-  if (allowStream && Array.isArray(data.stream)) {
-    return normalizeUsage(lastStreamUsage(data.stream));
-  }
-  return null;
+  return normalizeUsage(data.usage)
+    ?? (allowStream && Array.isArray(data.stream) ? lastStreamUsage(data.stream) : null);
 }
 
 function makeRow(seq, time, provider, model, kind, usage) {
@@ -192,7 +188,7 @@ function emptyState() {
 /** Strict whitelist rebuild of a previous JSON state; malformed input -> fresh state. */
 function restoreState(previous) {
   const state = emptyState();
-  if (!isRecord(previous) || (previous.v !== STATE_VERSION && previous.v !== 1)) return state;
+  if (!isRecord(previous) || ![1, 2, STATE_VERSION].includes(previous.v)) return state;
 
   const lastSeq = previous.lastSeq;
   if (typeof lastSeq === 'number' && Number.isSafeInteger(lastSeq) && lastSeq >= -1) {

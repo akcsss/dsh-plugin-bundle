@@ -114,13 +114,50 @@ test('only v1 cursors with attempts need a one-time replay, even with a matching
   assert.equal(buildReport(db).totals.tokens, 200)
   await replay()
   assert.equal(buildReport(db).totals.tokens, 100)
-  assert.equal(db.getCursor(id).state.v, 2)
+  assert.equal(db.getCursor(id).state.v, 3)
   db.commit({ ...legacy, rows: [row] })
   const version = db.version()
   store.reads.length = 0
   await replay()
   assert.equal(db.version(), version)
   assert.deepEqual(store.reads.map(([start]) => start), [2])
+})
+
+test('#19: prefer a valid direct usage, then the last complete valid stream sample', () => {
+  const valid = { inputTokens: 10, outputTokens: 5 }
+  const invalid = { inputTokens: '10', outputTokens: 5 }
+  const samples = stream(usage, valid, { ...valid, inputTokens: -1 }, null, {})
+  for (const kind of ['assistant/message', 'assistant/attempt']) {
+    const fold = data => foldPage([event(0, kind, data)]).rows[0]
+    for (const direct of [undefined, invalid]) {
+      const row = fold({ usage: direct, stream: samples })
+      assert.deepEqual([row.uncached, row.output, row.total, row.missing], [10, 5, 15, 0])
+    }
+    assert.equal(fold({ usage, stream: samples }).total, 100)
+    assert.equal(fold({ usage: invalid, stream: stream(invalid, null) }).missing, 1)
+    assert.equal(fold({ stream: stream(valid, { inputTokens: 0, outputTokens: 0 }) }).total, 0)
+  }
+  assert.equal(foldPage([event(0, 'compaction/summary', { usage: invalid, stream: samples })]).rows[0].missing, 1)
+})
+
+test('#19: repair a previously missing v2 row once, without double-counting on the next scan', async () => {
+  using db = new Ledger(':memory:')
+  const store = fixture([event(0, 'assistant/message', { usage: {}, stream: stream(usage) }), event(1, 'turn/end')])
+  const id = sessionKey(store.header.id)
+  const replay = () => indexSession(store, db, store.header.id, { pageSize: 1 })
+  await replay()
+  const cursor = db.getCursor(id)
+  const missing = foldPage([message(0, {})]).rows[0]
+  db.commit({ id, project: 'test', agent: 'subagent', ...cursor, expected: cursor.next,
+    state: { ...cursor.state, v: 2 }, reset: true, rows: [missing] })
+  assert.equal(buildReport(db).totals.missing, 1)
+  await replay()
+  assert.equal(buildReport(db).totals.tokens, 100)
+  assert.equal(buildReport(db).totals.missing, 0)
+  const revision = db.version()
+  await replay()
+  assert.equal(db.version(), revision)
+  assert.equal([...db.rows()].length, 1)
 })
 
 test('invalid usage and unknown routes do not abort indexing or fabricate zero cache reads', async () => {
