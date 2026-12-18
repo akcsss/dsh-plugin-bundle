@@ -2657,7 +2657,18 @@ window.__ModuleLoader__.load({
               open: openKey === 'quotaSwitch',
               onToggle: (next) => setOpenKey(next ? 'quotaSwitch' : null),
               onChange: (v) => void applyPatch({ quotaSwitchThreshold: v }),
-            }))
+            }),
+            status.engineMode === 'native' && typeof status.mirrorNativeSteps === 'boolean' ? h(ChoiceRow, {
+              label: t('Native tool steps', '原生工具分步显示'),
+              hint: t('Show built-in tools as separate steps and post progress while waiting for background agents. Applies to the next turn.',
+                '把内置工具显示为独立步骤，等待后台子代理时可先发出阶段性回复。下个回合生效。'),
+              options: [{ value: true, label: t('On', '开启') }, { value: false, label: t('Off', '关闭') }],
+              value: status.mirrorNativeSteps,
+              disabled: busy,
+              open: openKey === 'mirrorNativeSteps',
+              onToggle: (next) => setOpenKey(next ? 'mirrorNativeSteps' : null),
+              onChange: (v) => void applyPatch({ mirrorNativeSteps: v }),
+            }) : null)
             : null,
           status ? h(DisplayAliases, { status, client: props.client, onStatus: adoptStatus }) : null,
           // Provider-level allowlist: the same block the Models page card renders.

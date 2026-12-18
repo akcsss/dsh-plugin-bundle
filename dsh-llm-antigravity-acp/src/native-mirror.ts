@@ -47,9 +47,10 @@ export interface MirrorToolDefinition {
     readonly schema: Record<string, unknown>
     render(args: unknown, value: unknown): ContentBlock[]
   }
-  readonly host: 'independent'
+  readonly environment: 'independent' // DSH 0.2
+  readonly host: 'independent' // DSH 0.3
   isConcurrencySafe(args: unknown): boolean
-  execute(args: unknown, exec: { callId: string; signal?: AbortSignal }): Promise<NativeMirrorOutput>
+  execute(args: unknown, exec: { callId: string; signal?: AbortSignal; agent?: { session?: { id?: string } } }): Promise<NativeMirrorOutput>
   presentCall(args: unknown): {
     card: 'generic'
     title: string
@@ -125,7 +126,7 @@ function mapPresentationKind(tool: string, rawKind?: string): 'read' | 'edit' | 
  * @returns a validated DSH tool definition.
  */
 export function createNativeMirrorTool(
-  executeMirror: (callId: string, args: NativeMirrorArgs, signal?: AbortSignal) => Promise<NativeMirrorOutput>,
+  executeMirror: (callId: string, args: NativeMirrorArgs, signal: AbortSignal | undefined, sessionId: string) => Promise<NativeMirrorOutput>,
 ): MirrorToolDefinition {
   return {
     name: NATIVE_MIRROR_TOOL_NAME,
@@ -160,10 +161,13 @@ export function createNativeMirrorTool(
         return [{ type: 'text', text: summary }]
       },
     },
+    environment: 'independent',
     host: 'independent',
     isConcurrencySafe: () => true,
-    execute(args: unknown, exec: { callId: string; signal?: AbortSignal }): Promise<NativeMirrorOutput> {
-      return executeMirror(exec.callId, parseMirrorArgs(args), exec.signal)
+    async execute(args, exec) {
+      const sessionId = exec.agent?.session?.id
+      if (!sessionId) throw new Error('Native tool mirror requires an owning session')
+      return executeMirror(exec.callId, parseMirrorArgs(args), exec.signal, sessionId)
     },
     presentCall(rawArgs: unknown) {
       const args = parseMirrorArgs(rawArgs)

@@ -1126,8 +1126,10 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
       ) {
         continue
       }
-      if (heldZeroThoughtText.length > 0 && host.verifyEndTurn !== undefined) {
-        const hadZeroThoughtHold = !sawStepThought && !emittedVisibleText
+      // A quiet checkpoint commits already-streamed prose too. Verify before
+      // consuming this step's usage, otherwise the final check misses its sample.
+      if (host.verifyEndTurn !== undefined) {
+        const hadZeroThoughtHold = heldZeroThoughtText.length > 0 && !sawStepThought && !emittedVisibleText
         const verdict = await host.verifyEndTurn(hadZeroThoughtHold)
         if (Boolean(signal?.aborted)) {
           host.cancel()

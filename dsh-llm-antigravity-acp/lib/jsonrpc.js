@@ -120,6 +120,8 @@ export class JsonRpcPeer {
         if (this.closed !== undefined)
             return;
         this.closed = error;
+        this.lineQueue.length = 0;
+        this.buffer = '';
         for (const [id, pending] of this.pending) {
             this.pending.delete(id);
             pending.reject(new JsonRpcClosedError(`${pending.method}: ${error.message}`));
@@ -135,6 +137,8 @@ export class JsonRpcPeer {
         }
     }
     onData(chunk) {
+        if (this.closed)
+            return;
         this.buffer += chunk;
         let newline = this.buffer.indexOf('\n');
         while (newline >= 0) {

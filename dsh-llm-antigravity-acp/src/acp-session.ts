@@ -173,6 +173,8 @@ const BACKGROUND_STEER_SOURCES: ReadonlySet<string> = new Set([
   'time-context',
   'agent-instructions',
   'repeat-tool-reminder',
+  'ptc-mode',
+  'schedule', // next-step schedule edits are notices; actual reminders use next-turn
   'compaction',
   'system-reminder',
   'plugin',

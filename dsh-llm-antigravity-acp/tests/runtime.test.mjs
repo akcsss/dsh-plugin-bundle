@@ -1617,6 +1617,30 @@ test('preflight shares probes, rechecks CLI and script replacement, and refreshe
   assert.equal(checks, 1, 'official path never runs a legacy script')
 })
 
+test('cold metadata rechecks transient version errors and recognizes already verified legacy CLIs read-only', async () => {
+  const config = { command: fake, patchScript: fake, autoPatch: true }
+  const { promise, resolve } = Promise.withResolvers()
+  let calls = 0
+  const probe = new ContextProbe(config, async argv => {
+    assert.ok(argv.includes('--version'))
+    if (++calls === 1) throw new Error('transient version lookup failure')
+    if (calls === 2) await promise
+    return { code: 0, stderr: '', stdout: calls === 2 ? '1.5.32' : '1.6.0' }
+  })
+  assert.equal((await probe.inspect('metadata')).unlock.status, 'unknown')
+  const start = probe.inspect('start')
+  const refresh = probe.inspect('refresh')
+  resolve()
+  assert.equal((await start).unlock.status, 'official')
+  assert.equal((await refresh).version, '1.6.0')
+  assert.equal(calls, 3)
+  const legacy = new ContextProbe(config, async argv => {
+    assert.ok(argv.includes('--version') || argv.includes('--dry-run'))
+    return { code: 0, stdout: argv.includes('--version') ? '1.5.21' : 'all gates already unlocked', stderr: '' }
+  })
+  assert.equal((await legacy.inspect('metadata')).unlock.status, 'unlocked')
+})
+
 test('#23: Carbon on agy 1.5.32 uses the official window on the first request, including across live changes', async () => {
   const launches = [], commands = []
   const { adapter, runtime, prompts } = makeRuntime({
@@ -1664,6 +1688,7 @@ test('changing a window while a tool is parked never drops its result or inflate
   const [call] = callsOf(start)
   assert.equal(runtime.configure({ contextWindow: 750000 }).contextWindows[base.model], 512000)
   assert.equal(runtime.status().contextLimits[base.model], 'busy')
+  runtime.configure({ accounts: [runtimeAccount('default', { system: true, env: { [COMPACT_ENV]: '700K' } })] })
   messages.push(assistantFrom('a1', start), tool('t1', call.id, 'done'))
   const resumed = await collect(adapter.stream({ ...base, messages }))
   assert.equal(textOf(resumed), 'RESULT(bash)=done')
@@ -1671,7 +1696,7 @@ test('changing a window while a tool is parked never drops its result or inflate
   messages.push(assistantFrom('a2', resumed), user('u2', 'continue'))
   const next = await collect(adapter.stream({ ...base, messages }))
   assert.equal(finishOf(next).reason.kind, 'stop')
-  assert.deepEqual(launches, ['512000', '750000'])
+  assert.deepEqual(launches, ['512000', '700000'])
 })
 
 test('model inventory, account cap and precise environment override can all narrow 1.6.0', async () => {

@@ -323,11 +323,11 @@ export function apply(ctx: Context, config: Config): void {
       include?: (registry: ReturnType<typeof createNativeMirrorRegistry>) => () => void
     } | undefined
     if (typeof tools?.include !== 'function') return
-    const mirrorTool = createNativeMirrorTool((callId, args, signal) => runtime.executeNativeMirrorTool(callId, args, signal))
+    const mirrorTool = createNativeMirrorTool((callId, args, signal, sessionId) => runtime.executeNativeMirrorTool(callId, args, signal, sessionId))
     const mirrorRegistry = createNativeMirrorRegistry(
       config.provider,
       mirrorTool,
-      () => runtime.mirrorNativeSteps(),
+      () => runtime.engineMode() === 'native' && runtime.mirrorNativeSteps(),
     )
     toolsCtx.effect(() => tools.include!(mirrorRegistry), 'antigravity-acp: native mirror tool')
   })

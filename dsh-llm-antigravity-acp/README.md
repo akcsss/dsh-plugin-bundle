@@ -2,7 +2,7 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
-**0.4.5**：支持 Gemini Helium 的四档推理。agy 1.5.32 及以上直接使用官方 ACP 压缩配置，无需安装额外脚本。见[上下文窗口](#上下文窗口)。
+**0.4.6**：原生模式支持中途插话、内置工具分步显示和后台等待时先发出阶段性回复。包含 0.4.5 的 Gemini Helium 四档推理和[上下文窗口修复](#上下文窗口)；agy 1.5.32 及以上直接使用官方 ACP 压缩配置，无需安装额外脚本。
 
 ## 使用前请先看
 
@@ -155,6 +155,12 @@ pnpm dsh plugin --profile web add ./plugins/dsh-llm-antigravity-acp
 
 Helium 使用[共享 Gemini 额度](https://antigravity.google/docs/plans.md)，不占 Argon 独立额度。旧模型的速度阈值不套用到 Helium。
 
+## 原生模式中的插话和工具步骤
+
+使用 `native` 时，可在任务进行中通过 DSH 的「插话」补充文字或图片。在支持并发提示的 CLI 上，插话不会主动取消正在运行的内置工具；旧版明确拒绝并发时，插件会尝试在工具边界继续。定时任务变更通知、PTC 提示等被动上下文不主动触发插话。
+
+「设置 → Antigravity → 原生工具分步显示」默认开启。`agy_native` 仅在宿主记录内置工具步骤，不会重复执行命令，也不会通过 MCP 暴露给 agy。等待后台子代理时，若已有正文、没有在途工具且静默约 2.5 秒，`wait_background` 会先提交当前回复，再等待后续进度或插话，不结束整个回合。关闭分步显示或宿主未提供镜像工具时，回退到行内工具记录。
+
 ## 上下文窗口
 
 - **agy ≥ 1.5.32**：[官方 ACP 已支持压缩阈值](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.32)。插件默认以 512,000 为目标，通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 传给 ACP 子进程，不修改系统环境或 CLI 文件。已有环境变量可用 token 数、K/M 或百分比指定；账号设置只能收窄全局预算。
@@ -175,6 +181,7 @@ Helium 使用[共享 Gemini 额度](https://antigravity.google/docs/plans.md)，
 | `contextWindow` | `0` | `0` 为自动，非零为请求值。全局、模型和账号限制见上方「上下文窗口」。 |
 | `configVersion` | `0` | 配置结构版本，启动迁移后由插件写入当前值 |
 | `defaultEffort` | `high` | 请求未带档位时的配置兜底，不在设置页展示 |
+| `mirrorNativeSteps` | `true` | 原生模式显示独立工具步骤及后台等待检查点，下一回合生效 |
 | `autoPatch` | `true` | 仅旧版 CLI 使用，agy 1.5.32 起跳过脚本 |
 | `patchScript` | 空 | 解锁脚本；空则 `~/.gemini/antigravity/tools/agy-patch.py` |
 | `maxLiveSessions` | `16` | 同时保留的 ACP 会话上限 |

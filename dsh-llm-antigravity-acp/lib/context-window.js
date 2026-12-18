@@ -47,17 +47,23 @@ export class ContextProbe {
     current;
     key = '';
     running;
+    refreshing = false;
     constructor(config, run) {
         this.config = config;
         this.run = run;
     }
     async inspect(mode) {
         if (this.running) {
+            if (mode === 'refresh' && !this.refreshing) {
+                await this.running.catch(() => undefined);
+                return this.inspect('refresh');
+            }
             const result = await this.running;
-            if (mode === 'metadata' || result.unlock)
+            if (mode === 'metadata' || !result.retryAtStart)
                 return result;
             return this.inspect('start');
         }
+        this.refreshing = mode === 'refresh';
         this.running = this.probe(mode).catch(error => {
             this.current = undefined;
             throw error;
@@ -73,9 +79,9 @@ export class ContextProbe {
             ...(legacy ? [script, stamp(script), this.config.autoPatch] : [])]);
         const key = fingerprint(this.current?.unlock?.status !== 'official' && !!this.current);
         const cached = key === this.key ? this.current : undefined;
-        if (mode !== 'refresh' && cached && (cached.unlock || mode === 'metadata'))
+        if (mode !== 'refresh' && cached && (!cached.retryAtStart || mode === 'metadata'))
             return cached;
-        const version = mode !== 'refresh' && cached ? cached.version : await readVersion(binary, this.run);
+        const version = await readVersion(binary, this.run);
         assertSupportedAgyVersion(version, binary);
         const info = { binary, version };
         if (supportsAcpCompact(version)) {
@@ -83,10 +89,13 @@ export class ContextProbe {
         }
         else if (!/\b\d+\.\d+\.\d+\b/.test(version.replace(/^v/, ''))) {
             info.unlock = { status: 'unknown', applied: false, detail: `unknown CLI version; using ${LOCKED_CONTEXT_WINDOW} tokens` };
+            info.retryAtStart = mode === 'metadata';
         }
-        else if (mode !== 'metadata') {
-            info.unlock = await checkUnlock(binary, script, this.config.autoPatch, this.run)
+        else {
+            // Legacy binaries may already be unlocked at cold start. Metadata is read-only.
+            info.unlock = await checkUnlock(binary, script, mode !== 'metadata' && this.config.autoPatch, this.run)
                 .catch(() => ({ status: 'unknown', applied: false, detail: 'legacy context check unavailable' }));
+            info.retryAtStart = mode === 'metadata' && this.config.autoPatch && info.unlock.status === 'locked';
         }
         this.key = fingerprint(info.unlock?.status !== 'official', info.unlock?.applied ? stamp(binary) : binaryStamp);
         this.current = info;

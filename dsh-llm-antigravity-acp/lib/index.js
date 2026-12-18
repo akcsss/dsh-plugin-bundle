@@ -280,8 +280,8 @@ export function apply(ctx, config) {
         const tools = toolsCtx.get('tools');
         if (typeof tools?.include !== 'function')
             return;
-        const mirrorTool = createNativeMirrorTool((callId, args, signal) => runtime.executeNativeMirrorTool(callId, args, signal));
-        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => runtime.mirrorNativeSteps());
+        const mirrorTool = createNativeMirrorTool((callId, args, signal, sessionId) => runtime.executeNativeMirrorTool(callId, args, signal, sessionId));
+        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => runtime.engineMode() === 'native' && runtime.mirrorNativeSteps());
         toolsCtx.effect(() => tools.include(mirrorRegistry), 'antigravity-acp: native mirror tool');
     });
     ctx.inject(['settings'], (settingsCtx) => {

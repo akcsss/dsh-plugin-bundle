@@ -107,10 +107,14 @@ export function createNativeMirrorTool(executeMirror) {
                 return [{ type: 'text', text: summary }];
             },
         },
+        environment: 'independent',
         host: 'independent',
         isConcurrencySafe: () => true,
-        execute(args, exec) {
-            return executeMirror(exec.callId, parseMirrorArgs(args), exec.signal);
+        async execute(args, exec) {
+            const sessionId = exec.agent?.session?.id;
+            if (!sessionId)
+                throw new Error('Native tool mirror requires an owning session');
+            return executeMirror(exec.callId, parseMirrorArgs(args), exec.signal, sessionId);
         },
         presentCall(rawArgs) {
             const args = parseMirrorArgs(rawArgs);

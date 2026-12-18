@@ -37,7 +37,7 @@ export function officialWindow(configured: number, override: string | undefined,
 }
 
 interface ProbeOptions { command: string; patchScript: string; autoPatch: boolean }
-interface CliInfo { binary: string; version: string; unlock?: UnlockState }
+interface CliInfo { binary: string; version: string; unlock?: UnlockState; retryAtStart?: boolean }
 
 function stamp(path: string): string {
   try {
@@ -51,15 +51,21 @@ export class ContextProbe {
   current: CliInfo | undefined
   private key = ''
   private running: Promise<CliInfo> | undefined
+  private refreshing = false
 
   constructor(private readonly config: ProbeOptions, private readonly run: CommandRunner) {}
 
   async inspect(mode: 'metadata' | 'start' | 'refresh'): Promise<CliInfo> {
     if (this.running) {
+      if (mode === 'refresh' && !this.refreshing) {
+        await this.running.catch(() => undefined)
+        return this.inspect('refresh')
+      }
       const result = await this.running
-      if (mode === 'metadata' || result.unlock) return result
+      if (mode === 'metadata' || !result.retryAtStart) return result
       return this.inspect('start')
     }
+    this.refreshing = mode === 'refresh'
     this.running = this.probe(mode).catch(error => {
       this.current = undefined
       throw error
@@ -76,17 +82,20 @@ export class ContextProbe {
       ...(legacy ? [script, stamp(script), this.config.autoPatch] : [])])
     const key = fingerprint(this.current?.unlock?.status !== 'official' && !!this.current)
     const cached = key === this.key ? this.current : undefined
-    if (mode !== 'refresh' && cached && (cached.unlock || mode === 'metadata')) return cached
-    const version = mode !== 'refresh' && cached ? cached.version : await readVersion(binary, this.run)
+    if (mode !== 'refresh' && cached && (!cached.retryAtStart || mode === 'metadata')) return cached
+    const version = await readVersion(binary, this.run)
     assertSupportedAgyVersion(version, binary)
     const info: CliInfo = { binary, version }
     if (supportsAcpCompact(version)) {
       info.unlock = { status: 'official', applied: false, detail: 'using official ACP auto-compaction' }
     } else if (!/\b\d+\.\d+\.\d+\b/.test(version.replace(/^v/, ''))) {
       info.unlock = { status: 'unknown', applied: false, detail: `unknown CLI version; using ${LOCKED_CONTEXT_WINDOW} tokens` }
-    } else if (mode !== 'metadata') {
-      info.unlock = await checkUnlock(binary, script, this.config.autoPatch, this.run)
+      info.retryAtStart = mode === 'metadata'
+    } else {
+      // Legacy binaries may already be unlocked at cold start. Metadata is read-only.
+      info.unlock = await checkUnlock(binary, script, mode !== 'metadata' && this.config.autoPatch, this.run)
         .catch((): UnlockState => ({ status: 'unknown', applied: false, detail: 'legacy context check unavailable' }))
+      info.retryAtStart = mode === 'metadata' && this.config.autoPatch && info.unlock.status === 'locked'
     }
     this.key = fingerprint(info.unlock?.status !== 'official', info.unlock?.applied ? stamp(binary) : binaryStamp)
     this.current = info

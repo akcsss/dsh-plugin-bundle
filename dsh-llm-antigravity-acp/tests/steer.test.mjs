@@ -14,6 +14,7 @@ import { AcpTurn, pumpStep } from '../lib/conversation.js'
 import { renderTranscript, replayPrompt } from '../lib/history.js'
 import { createNativeMirrorRegistry, createNativeMirrorTool, NATIVE_MIRROR_TOOL_NAME, NATIVE_WAIT_TOOL_NAME } from '../lib/native-mirror.js'
 import { parseConfigureRequest } from '../lib/remote.js'
+import { JsonRpcPeer } from '../lib/jsonrpc.js'
 
 const runtimes = []
 const tempDirs = []
@@ -206,7 +207,7 @@ function makeRuntime(harness, { config: configExtra = {}, host: hostExtra = {} }
       ...configExtra,
     },
     spawnAcp: harness.spawnAcp,
-    runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? 'mock-agy 1.6.0' : '{}', stderr: '' }),
+    runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }),
     readImage: async block => ({ data: `b64:${block.attachment.attachmentId}`, mimeType: 'image/png' }),
     canReadImages: () => true,
     log: { info: () => undefined, warn: () => undefined },
@@ -242,6 +243,20 @@ const collect = async (iterable) => {
 const textOf = chunks => chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('')
 const reasoningOf = chunks => chunks.filter(c => c.type === 'reasoning-delta').map(c => c.text).join('')
 const finishOf = chunks => chunks.at(-1)
+
+test('same-read ACP updates follow their response continuation even at EOF', async () => {
+  const input = new PassThrough(), output = new PassThrough(), order = []
+  const closed = Promise.withResolvers()
+  const peer = new JsonRpcPeer(input, output, {
+    onRequest: () => null, onNotification: name => order.push(name),
+    onClose: () => { order.push('end'); closed.resolve() },
+  })
+  const reply = peer.request('session/prompt', {}).then(() => order.push('reply'))
+  input.end('{"jsonrpc":"2.0","id":1,"result":{}}\n{"jsonrpc":"2.0","method":"session/update","params":{}}\n')
+  await Promise.all([reply, closed.promise])
+  assert.deepEqual(order, ['reply', 'session/update', 'end'])
+  output.end()
+})
 
 test('native mid-turn steer hands off via concurrent session/prompt without cancelling the running built-in tool', async () => {
   let toolStarted
@@ -445,6 +460,40 @@ test('does NOT interrupt final streaming prose when no built-in tool is active',
   assert.equal(harness.prompts[1].sessionId, p1Entry.sessionId)
 })
 
+test('a steer deferred by streaming prose is not sent again when the next prompt is steered', { timeout: 3000 }, async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const harness = createMockAcpHarness({ onPrompt(entry, { prompts }) {
+    if (prompts.length === 1) {
+      entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Prose' } })
+      first.resolve(entry)
+    } else if (prompts.length === 2) {
+      entry.update({ sessionUpdate: 'tool_call', toolCallId: 'read', name: 'read_file', status: 'in_progress' })
+      second.resolve(entry)
+    } else {
+      prompts[1].resolve({ stopReason: 'end_turn' })
+      entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Final' } })
+      entry.resolve({ stopReason: 'end_turn' })
+    }
+  } })
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerProseQuietMs: 5000 } })
+  const sessionId = 'S-prose-cleanup'
+  const messages = [user('one', 'Start')]
+  const ask = () => collect(adapter.stream({ provider: 'antigravity', model: 'gemini-4-hydrogen', sessionId, messages: [...messages] }))
+  const u2 = user('two', 'First followup'), u3 = user('three', 'New input')
+  const step1 = ask()
+  const p1 = await first.promise
+  runtime.notifyNextStepInput(sessionId, [u2])
+  p1.resolve({ stopReason: 'end_turn' })
+  messages.push(assistantFrom('a1', await step1), u2)
+  const step2 = ask()
+  await second.promise
+  runtime.notifyNextStepInput(sessionId, [u3])
+  messages.push(assistantFrom('a2', await step2), u3)
+  assert.equal(harness.prompts[2].text, 'New input')
+  assert.equal(textOf(await ask()), 'Final')
+  assert.equal(harness.prompts.length, 3)
+})
+
 test('ignores background context sources and cleans up unclaimed handoff on notifyTurnEnded', async () => {
   let toolStarted
   const waitForToolStarted = new Promise(r => { toolStarted = r })
@@ -612,6 +661,8 @@ test('native mirror registry scopes agy_native to antigravity agents and strips 
     summary: `${args.tool}: completed`,
   }))
   const registry = createNativeMirrorRegistry('antigravity', mirrorTool)
+  assert.equal(mirrorTool.environment, 'independent')
+  assert.equal(mirrorTool.host, 'independent')
 
   // Unscoped lookup (UI presenters / replay) resolves the tool.
   assert.equal(registry.get(NATIVE_MIRROR_TOOL_NAME), mirrorTool)
@@ -758,6 +809,24 @@ test('mirrors each agy built-in tool step as its own DSH step without extra sess
   assert.equal(harness.cancels.length, 0)
 })
 
+test('a failed prompt during a native mirror step is not replaced by a new steer', { timeout: 3000 }, async () => {
+  const harness = createMockAcpHarness({ onPrompt(entry) {
+    entry.update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', name: 'read_file', status: 'in_progress' })
+  } })
+  const { runtime, adapter } = makeRuntime(harness)
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', sessionId: 'S-error-mirror', tools: [MIRROR_TOOL_SCHEMA] }
+  const start = user('u1', 'read')
+  const step = await collect(adapter.stream({ ...base, messages: [start] }))
+  const [call] = toolCallsOf(step)
+  const result = runtime.executeNativeMirrorTool(call.id, JSON.parse(call.arguments))
+  harness.prompts[0].reject('You have reached your individual quota limit', -32000)
+  const settled = await result
+  assert.equal(settled.status, 'failed')
+  const messages = [start, assistantFrom('a', step), toolResultMsg('r', call.id, settled), user('u2', 'new input')]
+  await assert.rejects(collect(adapter.stream({ ...base, messages })), error => /QUOTA|RATE_LIMIT/.test(error?.code))
+  assert.equal(harness.prompts.length, 1)
+})
+
 test('steers while DSH is awaiting a long-running agy_native tool without cancelling it', async () => {
   let p1
   const harness = createMockAcpHarness({
@@ -793,8 +862,15 @@ test('steers while DSH is awaiting a long-running agy_native tool without cancel
   const calls1 = toolCallsOf(s1)
   assert.equal(calls1.length, 1)
 
+  // The host's unscoped registry is also used for presentation, never for execution.
+  const mirror = createNativeMirrorTool((...args) => runtime.executeNativeMirrorTool(...args))
+  const args = JSON.parse(calls1[0].arguments)
+  const exec = { callId: calls1[0].id, agent: { session: { id: base.sessionId } } }
+  await assert.rejects(mirror.execute(args, { callId: exec.callId }), /owning session/)
+  await assert.rejects(mirror.execute(args, { ...exec, agent: { session: { id: 'other' } }, signal: AbortSignal.abort() }), /this session/)
+  await assert.rejects(mirror.execute(args, { ...exec, callId: 'stale' }), /this session/)
   // DSH starts awaiting agy_native(run_command), then user steers mid-execution.
-  const execPromise = runtime.executeNativeMirrorTool(calls1[0].id, JSON.parse(calls1[0].arguments))
+  const execPromise = mirror.execute(args, exec)
   runtime.notifyNextStepInput('S-mirror-steer', [u2])
   const out1 = await execPromise
   assert.equal(out1.status, 'running', 'mirror tool yields early so DSH can immediately open Step 2 with steer')
@@ -1104,6 +1180,22 @@ test('pumpStep blocks degraded zero-thought prose BEFORE quietCommitMs wait_back
   assert.equal(verifyCalls, 1)
   assert.equal(cancelCalls, 1, 'quietCommitMs DEGRADED_ROUTE must cancel the still-open ACP prompt')
   assert.equal(textOf(emitted), '', 'zero-thought degraded prose must never leak before verifyEndTurn')
+  assert.equal(toolCallsOf(emitted).length, 0)
+})
+
+test('already streamed prose must pass the same quiet-commit check before a wait step is persisted', async () => {
+  const turn = new AcpTurn('t_visible', true, true)
+  turn.events.push({ kind: 'thought', text: 'Reasoning' })
+  turn.events.push({ kind: 'text', text: 'Status update' })
+  const emitted = []
+  await assert.rejects(async () => {
+    for await (const chunk of pumpStep(turn, {
+      parkSettleMs: 10, backgroundQuietCommitMs: 15, shouldCommitBackgroundWait: () => true,
+      holdZeroThoughtText: true, cancel() {},
+      verifyEndTurn: async held => { assert.equal(held, false); return 'degrade' },
+    })) emitted.push(chunk)
+  }, err => err?.code === 'DEGRADED_ROUTE')
+  assert.equal(emitted.some(c => c.type === 'finish' || c.type === 'usage'), false)
   assert.equal(toolCallsOf(emitted).length, 0)
 })
 
@@ -1613,6 +1705,9 @@ test('turn handoff syncs latest inFlightNativeTools at switch time and late busy
 })
 
 test('isForegroundSteerMessage filters DSH ContextFormed & plugin injections, and notifyNextStepCanceled prevents sending canceled steers', async () => {
+  for (const kind of ['schedule', 'ptc-mode']) {
+    assert.equal(isForegroundSteerMessage({ ...user(kind, 'passive change'), source: { kind } }), false)
+  }
   // Part A: ContextFormed passive forms & kind:'plugin' are filtered; real user/QQ/Web/scheduled inputs pass.
   assert.equal(isForegroundSteerMessage({ id: 'm1', role: 'user', content: [{ type: 'text', text: 'memo' }], source: { kind: 'qqbot:people-memo', form: 'instructions' } }), false)
   assert.equal(isForegroundSteerMessage({ id: 'm2', role: 'user', content: [{ type: 'text', text: 'ctx' }], source: { kind: 'plugin', plugin: 'time-context', form: 'snapshot' } }), false)

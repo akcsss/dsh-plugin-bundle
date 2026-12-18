@@ -941,6 +941,31 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   view.unmount()
 })
 
+test('#21: native tool step preference is configurable only for a capable native host', async () => {
+  for (const mode of ['native', 'bridge']) {
+    const calls = []
+    let status = { engineMode: mode, state: 'ready', mirrorNativeSteps: true, contextWindow: 512000, contextSource: 'official' }
+    const { registered, mount } = loadClientPlugin({ remoteService: {
+      status: async () => status,
+      configure: async patch => { calls.push({ ...patch }); return status = { ...status, ...patch } },
+    } })
+    const slot = registered.get('settings.section')
+    const view = mount(slot.Component, slot.meta.inject())
+    await flush()
+    const row = () => findAll(view.tree, n => n.tag === 'button' && textOf(n).startsWith('原生工具分步显示'))[0]
+    if (mode === 'bridge') assert.equal(row(), undefined)
+    else {
+      assert.equal(textOf(row()), '原生工具分步显示开启')
+      row().props.onClick(); await flush()
+      findOne(view.tree, n => n.props['aria-checked'] === false && textOf(n) === '关闭').props.onClick()
+      await flush()
+      assert.deepEqual(calls, [{ mirrorNativeSteps: false }])
+      assert.equal(textOf(row()), '原生工具分步显示关闭')
+    }
+    view.unmount()
+  }
+})
+
 test('DSH 0.3 exposes Context in the shared model options list', async () => {
   const { service, patches } = recordingService()
   const { registered, mount } = loadClientPlugin({ remoteService: service, parameterSlot: false })
