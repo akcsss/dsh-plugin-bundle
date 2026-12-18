@@ -183,6 +183,8 @@ export function createNativeMirrorRegistry(provider, tool, isEnabled = () => tru
             return scopeMatchesProvider(scope, provider) ? tool : undefined;
         },
         getAll(scope) {
+            // DSH `ToolsService.get(name)` builds its unscoped global view via `getAll(undefined)`
+            // for UI replay presenters; scoped model/agent views filter strictly by provider + toggle.
             if (scope !== undefined && scope !== null && !isEnabled())
                 return [];
             return scopeMatchesProvider(scope, provider) ? [tool] : [];

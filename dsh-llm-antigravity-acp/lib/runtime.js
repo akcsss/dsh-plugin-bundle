@@ -1596,8 +1596,8 @@ export class AntigravityRuntime {
     }
     newTurn(conv, messages, engineMode, mirrorNativeTools) {
         const turn = new AcpTurn(this.nextTurnTag(messages), engineMode === 'native', mirrorNativeTools);
-        turn.onBackgroundSubagent = () => {
-            conv.backgroundSubagentActive = true;
+        turn.onBackgroundSubagent = (active) => {
+            conv.backgroundSubagentActive = active;
         };
         return turn;
     }
@@ -1654,8 +1654,11 @@ export class AntigravityRuntime {
     }
     /**
      * Observe a DSH `agent/inbox/spliced` cancellation (`outcome: 'canceled'`) for
-     * `next-step`: clear buffered pending steers and drop any unclaimed pre-dispatched
-     * handoff so user-canceled queue entries are never forwarded or kept stale.
+     * `next-step`: clear buffered pending steers and timer so user-canceled queue
+     * entries are never dispatched. An already-dispatched `steerHandoff` is kept
+     * intact (since `removedCount` may only have removed a later queued item); if
+     * the handed-off message itself was canceled, `attempt()` (`allSentClaimed`)
+     * or `notifyTurnEnded` tears it down cleanly.
      * @param dshSessionId - DSH session id.
      */
     notifyNextStepCanceled(dshSessionId) {
@@ -1664,21 +1667,9 @@ export class AntigravityRuntime {
         const conv = this.conversations.get(`${dshSessionId}|${MAIN_PURPOSE}`);
         if (conv === undefined)
             return;
+        conv.steerCancelEpoch++;
         this.clearSteerTimer(conv);
         conv.pendingSteerMessages = [];
-        if (conv.steerHandoff !== undefined) {
-            const handoff = conv.steerHandoff;
-            this.clearSteerHandoffTimer(handoff);
-            conv.steerHandoff = undefined;
-            if (conv.turn === handoff.turn) {
-                this.dropTurn(conv, 'Queued next-step input was canceled before step entry.');
-            }
-            else {
-                if (conv.sessionId !== undefined)
-                    conv.process?.cancel(conv.sessionId);
-                handoff.turn.abandon('Queued next-step input was canceled before step entry.');
-            }
-        }
     }
     /**
      * Observe DSH `turn/end` for a session: clear any pending steer timer, drop an
@@ -1761,12 +1752,13 @@ export class AntigravityRuntime {
         const turn1 = conv.turn;
         const proc = conv.process;
         const sessionId = conv.sessionId;
+        if (conv.steerHandoff !== undefined)
+            return;
         if (turn1 === undefined
             || turn1.finished
             || turn1.promptEnded
             || turn1.hasUnsettledParkedCalls()
             || turn1.steerHandedOff
-            || conv.steerHandoff !== undefined
             || proc === undefined
             || sessionId === undefined) {
             conv.pendingSteerMessages = [];
@@ -1794,22 +1786,23 @@ export class AntigravityRuntime {
         const batch = conv.pendingSteerMessages.splice(0);
         if (batch.length === 0)
             return;
+        const cancelEpoch = conv.steerCancelEpoch;
         conv.steerDispatching = true;
-        let blocks;
         try {
-            blocks = await inputPrompt(batch, this.host.readImage, {
-                omitPureToolUpdates: true,
-                cloak: conv.promptCloak === true,
-            });
-        }
-        catch (error) {
-            conv.steerDispatching = false;
-            this.host.log.warn(`antigravity-acp: failed to prepare mid-turn steer prompt: ${error instanceof Error ? error.message : String(error)}`);
-            return;
-        }
-        try {
-            // Re-check liveness after async image resolution.
+            let blocks;
+            try {
+                blocks = await inputPrompt(batch, this.host.readImage, {
+                    omitPureToolUpdates: true,
+                    cloak: conv.promptCloak === true,
+                });
+            }
+            catch (error) {
+                this.host.log.warn(`antigravity-acp: failed to prepare mid-turn steer prompt: ${error instanceof Error ? error.message : String(error)}`);
+                return;
+            }
+            // Re-check liveness and inbox cancellation after async image resolution.
             if (this.disposed
+                || conv.steerCancelEpoch !== cancelEpoch
                 || conv.turn !== turn1
                 || turn1.finished
                 || turn1.promptEnded
@@ -1868,6 +1861,7 @@ export class AntigravityRuntime {
                 }
             }, orphanMs);
             handoff.orphanTimer.unref?.();
+            this.clearSteerTimer(conv);
             conv.steerHandoff = handoff;
             turn1.steerHandedOff = true;
             const p2 = proc.prompt(sessionId, blocks).then((result) => {
@@ -1878,20 +1872,39 @@ export class AntigravityRuntime {
                 // Only fall back to tool-boundary cancel when the CLI explicitly rejected
                 // concurrent `session/prompt` while turn1 is still running; real quota/auth/
                 // network errors must surface directly without cancelling live subagents.
-                if (conv.steerHandoff === handoff && isConcurrentPromptRejection(error)) {
-                    this.clearSteerHandoffTimer(handoff);
-                    conv.steerHandoff = undefined;
-                    if (conv.turn === turn1 && !turn1.promptEnded && !turn1.finished) {
-                        this.host.log.info(`antigravity-acp: concurrent steer prompt rejected (${error instanceof Error ? error.message : String(error)}); falling back to tool-boundary yield`);
-                        this.armToolBoundaryCancel(conv, turn1, proc, sessionId);
+                if (isConcurrentPromptRejection(error)) {
+                    if (conv.steerHandoff === handoff) {
+                        this.clearSteerHandoffTimer(handoff);
+                        conv.steerHandoff = undefined;
+                        if (conv.turn === turn1 && !turn1.promptEnded && !turn1.finished) {
+                            this.host.log.info(`antigravity-acp: concurrent steer prompt rejected (${error instanceof Error ? error.message : String(error)}); falling back to tool-boundary yield`);
+                            this.armToolBoundaryCancel(conv, turn1, proc, sessionId);
+                            return;
+                        }
+                        // `turn1` already finished before this busy rejection arrived; drop the
+                        // rejected handoff quietly so Step 2 sends cleanly on the now-idle session.
+                        turn2.abandon('Concurrent steer prompt rejected as previous prompt ended; retrying on next step.');
+                        if (conv.turn === turn2)
+                            conv.turn = undefined;
                         return;
                     }
-                    // `turn1` already finished before this busy rejection arrived; drop the
-                    // rejected handoff quietly so Step 2 sends cleanly on the now-idle session.
-                    turn2.abandon('Concurrent steer prompt rejected as previous prompt ended; retrying on next step.');
-                    if (conv.turn === turn2)
-                        conv.turn = undefined;
-                    return;
+                    // Step 2 already claimed `handoff` before this late busy rejection arrived:
+                    // resend in place on the same session rather than failing Step 2 with a spurious error.
+                    if (conv.turn === turn2
+                        && !this.disposed
+                        && conv.process === proc
+                        && conv.sessionId === sessionId
+                        && !turn2.finished
+                        && !turn2.abandoned) {
+                        if (turn1.promptEnded || turn1.finished) {
+                            this.host.log.info('antigravity-acp: claimed steer handoff rejected late as busy after previous turn ended; resending in place');
+                            this.startPrompt(conv, proc, blocks);
+                        }
+                        else {
+                            this.startConcurrentSteerPrompt(conv, proc, turn1, turn2, blocks);
+                        }
+                        return;
+                    }
                 }
                 this.settlePromptError(conv, turn2, gen2, error, handoff);
             });
@@ -2319,9 +2332,9 @@ export class AntigravityRuntime {
                     });
                     const toolDelta = consumeToolDelta(conv, tools);
                     let handoffStillValid = true;
-                    // Preserve a failed pre-dispatched handoff so `pump()` surfaces the error (e.g. QUOTA failover)
-                    // instead of silently discarding it under the `unsent` branch.
-                    const handoffFailed = handoff.turn.promptEnded && handoff.turn.events.peek()?.kind === 'error';
+                    // Preserve a failed pre-dispatched handoff (including `[text, error]`) so `pump()`
+                    // surfaces the error (e.g. QUOTA failover) instead of discarding it under `unsent`.
+                    const handoffFailed = handoff.turn.promptError !== undefined;
                     if (!handoffFailed && (unsent.length > 0 || toolDelta.length > 0)) {
                         conv.steerDispatching = true;
                         try {
@@ -2329,6 +2342,7 @@ export class AntigravityRuntime {
                                 ? await inputPrompt(unsent, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
                                 : [];
                             if (this.disposed
+                                || Boolean(options.signal?.aborted)
                                 || conv.turn !== handoff.turn
                                 || conv.process !== proc
                                 || conv.sessionId !== handoffSessionId
@@ -2353,11 +2367,12 @@ export class AntigravityRuntime {
                                         conv.turn = turn3;
                                         this.startConcurrentSteerPrompt(conv, proc, handoff.turn, turn3, extraBlocks);
                                     }
-                                    else if (handoff.turn.events.peek()?.kind !== 'error') {
+                                    else if (handoff.turn.promptError === undefined) {
                                         // Pre-dispatched turn2 already completed before Step 2 attached;
                                         // preserve any buffered visible prose and open a fresh in-place turn for the delta.
                                         await Promise.race([conv.promptSettled, delay(3_000)]);
                                         if (this.disposed
+                                            || Boolean(options.signal?.aborted)
                                             || conv.turn !== handoff.turn
                                             || conv.process !== proc
                                             || conv.sessionId !== handoffSessionId
@@ -2365,7 +2380,7 @@ export class AntigravityRuntime {
                                             || conv.steerHandoff !== undefined) {
                                             handoffStillValid = false;
                                         }
-                                        else {
+                                        else if (handoff.turn.promptError === undefined) {
                                             const turn3 = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled);
                                             turn3.inheritNativeStateFrom(handoff.turn);
                                             for (const ev of handoff.turn.drainBufferedVisibleEvents())
@@ -2384,27 +2399,31 @@ export class AntigravityRuntime {
                             conv.steerDispatching = false;
                         }
                     }
-                    if (handoffStillValid) {
-                        if (!this.disposed
-                            && conv.pendingSteerMessages.length > 0
-                            && conv.steerTimer === undefined
-                            && conv.steerHandoff === undefined
-                            && conv.turn !== undefined
-                            && !conv.turn.steerHandedOff
-                            && !conv.turn.finished
-                            && !conv.turn.promptEnded) {
-                            this.scheduleSteerDispatch(conv, this.host.steerCoalesceMs ?? DEFAULT_STEER_COALESCE_MS);
-                        }
-                        conv.reanswer.key = key;
-                        conv.reanswer.blocks = [];
-                        conv.reanswer.blocksAreReplay = false;
-                        conv.reanswer.awaiting = false;
-                        conv.reanswer.freshSession = false;
-                        this.lastAccount = slot.layout.id;
-                        this.pool.touch(slot.layout.id);
-                        yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) });
+                    if (!handoffStillValid) {
+                        // Turn/session ownership was torn down (e.g. `turn/end` or engine switch) during async prep:
+                        // abort this superseded request instead of falling through to normal session open on a stale proc.
+                        yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
                         return;
                     }
+                    if (!this.disposed
+                        && conv.pendingSteerMessages.length > 0
+                        && conv.steerTimer === undefined
+                        && conv.steerHandoff === undefined
+                        && conv.turn !== undefined
+                        && !conv.turn.steerHandedOff
+                        && !conv.turn.finished
+                        && !conv.turn.promptEnded) {
+                        this.scheduleSteerDispatch(conv, this.host.steerCoalesceMs ?? DEFAULT_STEER_COALESCE_MS);
+                    }
+                    conv.reanswer.key = key;
+                    conv.reanswer.blocks = [];
+                    conv.reanswer.blocksAreReplay = false;
+                    conv.reanswer.awaiting = false;
+                    conv.reanswer.freshSession = false;
+                    this.lastAccount = slot.layout.id;
+                    this.pool.touch(slot.layout.id);
+                    yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) });
+                    return;
                 }
             }
             if (hasUndeliveredPriorMcp) {
@@ -2424,9 +2443,13 @@ export class AntigravityRuntime {
                 this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.');
             }
             else {
-                const resumed = await this.resumeAfterToolStep(conv, slot, preparedMessages, proc, tools, promptCloak, engineMode, mirrorEnabled);
-                if (resumed) {
+                const resumeOutcome = await this.resumeAfterToolStep(conv, slot, preparedMessages, proc, tools, promptCloak, engineMode, mirrorEnabled);
+                if (resumeOutcome === 'resumed') {
                     yield* this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) });
+                    return;
+                }
+                if (resumeOutcome === 'lost') {
+                    yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
                     return;
                 }
                 this.dropTurn(conv, 'The conversation history changed; the harness restarted this turn.');
@@ -2776,6 +2799,7 @@ export class AntigravityRuntime {
             pendingSteerMessages: [],
             steerTimer: undefined,
             steerDispatching: false,
+            steerCancelEpoch: 0,
             steerHandoff: undefined,
             backgroundSubagentActive: false,
             dirty: false,
@@ -3502,7 +3526,7 @@ export class AntigravityRuntime {
         const sessionId = conv.sessionId;
         const expectedTotal = turn.pendingCalls.size + turn.pendingMirrorCalls.size;
         if (expectedTotal === 0)
-            return false;
+            return 'mismatch';
         const mcpResults = new Map();
         const matchedMirror = new Set();
         let last = -1;
@@ -3519,10 +3543,10 @@ export class AntigravityRuntime {
             }
         });
         if (mcpResults.size !== turn.pendingCalls.size || matchedMirror.size !== turn.pendingMirrorCalls.size)
-            return false;
+            return 'mismatch';
         const extras = messages.slice(last + 1);
         if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
-            return false;
+            return 'mismatch';
         turn.pendingMirrorCalls.clear();
         if (turn.pendingCalls.size > 0) {
             return await this.deliverResults(conv, slot, messages, proc, tools, promptCloak, mcpResults, extras, mirrorEnabled);
@@ -3535,7 +3559,7 @@ export class AntigravityRuntime {
         const steerExtras = nonPureExtras.filter(m => m.role !== 'user' || isForegroundSteerMessage(m));
         const toolDelta = consumeToolDelta(conv, tools);
         if (steerExtras.length === 0 && toolDelta.length === 0) {
-            return !turn.finished || turn.events.size > 0;
+            return (!turn.finished || turn.events.size > 0) ? 'resumed' : 'mismatch';
         }
         const steerIds = new Set(steerExtras.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0));
         const steerFingerprints = new Set(steerExtras.map(steerMessageFingerprint));
@@ -3558,24 +3582,26 @@ export class AntigravityRuntime {
                 || turn.abandoned
                 || conv.steerHandoff !== undefined
                 || turn.steerHandedOff) {
-                return false;
+                return 'lost';
             }
+            // If an MCP tool call parked on `turn` during async image reads, stay on `turn`
+            // so `pump()` hands that MCP call to DSH instead of abandoning approved work.
+            if (turn.hasUnsettledParkedCalls())
+                return 'resumed';
             if (toolDelta.length > 0)
                 extraBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` });
             if (extraBlocks.length === 0) {
-                return !turn.finished || turn.events.size > 0;
+                return (!turn.finished || turn.events.size > 0) ? 'resumed' : 'mismatch';
             }
             if (this.isTurnLive(turn)) {
                 const turn2 = this.newTurn(conv, messages, engineMode, mirrorEnabled);
                 turn2.inheritNativeStateFrom(turn);
                 for (const ev of turn.drainBufferedVisibleEvents())
                     turn2.events.push(ev);
-                if (turn.hasUnsettledParkedCalls())
-                    turn.abandon('Superseded by newer user interjection.');
                 turn.steerHandedOff = true;
                 conv.turn = turn2;
                 this.startConcurrentSteerPrompt(conv, proc, turn, turn2, extraBlocks);
-                return true;
+                return 'resumed';
             }
             // Previous ACP prompt already settled before Step N+1 attached; preserve any
             // buffered thought/text events from `turn` so visible prose is never dropped.
@@ -3586,19 +3612,19 @@ export class AntigravityRuntime {
                 || conv.sessionId !== sessionId
                 || turn.abandoned
                 || conv.steerHandoff !== undefined) {
-                return false;
+                return 'lost';
             }
+            if (turn.hasUnsettledParkedCalls())
+                return 'resumed';
             const turn2 = this.newTurn(conv, messages, engineMode, mirrorEnabled);
             turn2.inheritNativeStateFrom(turn);
             for (const ev of turn.drainBufferedVisibleEvents())
                 turn2.events.push(ev);
-            if (turn.hasUnsettledParkedCalls())
-                turn.abandon('Superseded by newer user interjection.');
             conv.turn = turn2;
             if (conv.sessionId !== undefined)
                 this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId));
             this.startPrompt(conv, proc, extraBlocks);
-            return true;
+            return 'resumed';
         }
         finally {
             conv.steerDispatching = false;
@@ -3629,10 +3655,10 @@ export class AntigravityRuntime {
                 }
             });
             if (results.size !== turn.pendingCalls.size)
-                return false;
+                return 'mismatch';
             extras = messages.slice(last + 1);
             if (extras.some(m => m.role === 'assistant' || m.role === 'tool'))
-                return false;
+                return 'mismatch';
         }
         const nonPureExtras = extras.filter(m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')));
         const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : '';
@@ -3667,7 +3693,7 @@ export class AntigravityRuntime {
             || conv.process !== proc
             || conv.sessionId !== sessionId
             || turn.abandoned) {
-            return false;
+            return 'lost';
         }
         const toolDelta = consumeToolDelta(conv, tools);
         const suffix = [toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n');
@@ -3687,7 +3713,7 @@ export class AntigravityRuntime {
                 ...extraImages.map(img => ({ type: 'image', data: img.data, mimeType: img.mimeType })),
             ];
             this.startPrompt(conv, proc, replayBlocks);
-            return true;
+            return 'resumed';
         }
         for (const [index, call] of pending.entries()) {
             const message = results.get(call.id);
@@ -3700,7 +3726,7 @@ export class AntigravityRuntime {
                 result.content.push(...extraImages);
             call.result.resolve(result);
         }
-        return true;
+        return 'resumed';
     }
     isTurnLive(turn) {
         return !turn.finished && !turn.promptEnded;
@@ -3915,17 +3941,21 @@ export class AntigravityRuntime {
         let verdict;
         const unlock = await this.gateMutex.acquire(conv.key);
         try {
+            if (conv.turn !== turn || turn.abandoned) {
+                return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+            }
             // The merged read judges the generation that is about to run this tool call and
             // stages its usage for the step that ends when the call is handed over.
-            verdict = await this.readGenStepSample(conv, conv.turn, dbPath, model, effort, { isToolStep: true });
+            verdict = await this.readGenStepSample(conv, turn, dbPath, model, effort, { isToolStep: true });
         }
         finally {
             unlock();
         }
         if (verdict?.degraded !== true)
             return undefined;
-        if (signal.aborted)
+        if (signal.aborted || conv.turn !== turn || turn.abandoned) {
             return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true };
+        }
         // Speed, cache-granularity, and thinking-depth signals are evidence about the
         // route, not about this tool call: outside the intervention level, or once the
         // user turn's re-answer budget is spent, the call goes to the harness, whose own
@@ -4462,7 +4492,25 @@ function messageIds(messages) {
     return messages.map(m => m.id ?? '');
 }
 function steerContentFingerprint(message) {
-    return `fp:${digest(`${message.role}|${renderTranscript([message], false)}`)}`;
+    const blocks = Array.isArray(message.content)
+        ? message.content.map((block) => {
+            switch (block.type) {
+                case 'text':
+                    return { type: 'text', text: block.text };
+                case 'image':
+                    return { type: 'image', attachmentId: block.attachment.attachmentId, offloaded: block.offloaded === true };
+                case 'file':
+                    return { type: 'file', attachmentId: block.attachment.attachmentId };
+                case 'tool-addition':
+                    return { type: 'tool-addition', toolName: block.toolName };
+                case 'tool-removal':
+                    return { type: 'tool-removal', toolName: block.toolName };
+                default:
+                    return block;
+            }
+        })
+        : [];
+    return `fp:${digest(JSON.stringify({ role: message.role, blocks }))}`;
 }
 function steerMessageFingerprint(message) {
     if (typeof message.id === 'string' && message.id.length > 0)

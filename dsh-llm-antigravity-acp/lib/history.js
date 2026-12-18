@@ -456,8 +456,10 @@ function classifyMirroredToolCalls(messages) {
  */
 export function renderTranscript(messages, cloak = false, preclassified) {
     const lines = [];
-    const mirroredWaitIds = new Set(preclassified?.waitIds);
-    const mirroredToolIds = new Set(preclassified?.toolIds);
+    const localWaitIds = preclassified === undefined ? new Set() : undefined;
+    const localToolIds = preclassified === undefined ? new Set() : undefined;
+    const mirroredWaitIds = preclassified?.waitIds ?? localWaitIds;
+    const mirroredToolIds = preclassified?.toolIds ?? localToolIds;
     for (const message of messages) {
         switch (message.role) {
             case 'user':
@@ -472,10 +474,10 @@ export function renderTranscript(messages, cloak = false, preclassified) {
                         if (block.name === NATIVE_MIRROR_TOOL_NAME) {
                             const parsed = parseMirroredToolArguments(block.arguments);
                             if (parsed.tool === NATIVE_WAIT_TOOL_NAME) {
-                                mirroredWaitIds.add(block.id);
+                                localWaitIds?.add(block.id);
                             }
                             else {
-                                mirroredToolIds.add(block.id);
+                                localToolIds?.add(block.id);
                                 const detail = parsed.detail !== undefined && parsed.detail.length > 0 ? ` (${parsed.detail})` : '';
                                 lines.push(`<native_tool id="${block.id}" name="${parsed.tool}">${detail}</native_tool>`);
                             }

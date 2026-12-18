@@ -302,8 +302,10 @@ export class AcpTurn {
     nativeMirrorByAcpId = new Map();
     /** Currently active `wait_background` mirror call waiting for new ACP activity or a user steer. */
     activeBackgroundWait;
-    /** Invoked when a background subagent/workflow native tool is observed on ACP. */
+    /** Invoked when a background subagent/workflow native tool activates or fails cleanly. */
     onBackgroundSubagent;
+    /** ACP toolCallIds of `invoke_subagent` / `run_workflow` calls that have started and not failed. */
+    backgroundSubagentCallIds = new Set();
     /** DSH steps this turn has ended with `tool-calls`. */
     toolSteps = 0;
     /** Long-decode continuations sent in this turn. */
@@ -322,6 +324,8 @@ export class AcpTurn {
     abandoned = false;
     /** True as soon as the underlying ACP `session/prompt` RPC settled (before pumpStep drains queued events). */
     promptEnded = false;
+    /** Terminal error recorded by {@link pushError}, observable even when earlier visible text is still queued ahead of it. */
+    promptError;
     /** True while waiting for a rejected concurrent prompt to cancel `previousTurn`; ignores stale chunks except tool completions. */
     suppressIncomingUpdates = false;
     /** A parked call was answered with a still-running notice and the agent has not resumed waiting yet. */
@@ -496,6 +500,7 @@ export class AcpTurn {
     /** Record a prompt error and release any waiting mirror calls. */
     pushError(error) {
         this.promptEnded = true;
+        this.promptError = error;
         this.resolveAllMirrorCalls('failed', error.message);
         this.events.push({ kind: 'error', error });
     }
@@ -682,6 +687,10 @@ export class AcpTurn {
                         summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, status),
                     });
                 }
+                if (status !== 'completed' && this.backgroundSubagentCallIds.delete(update.toolCallId)) {
+                    if (this.backgroundSubagentCallIds.size === 0)
+                        this.onBackgroundSubagent?.(false);
+                }
             }
             else if (!this.suppressIncomingUpdates) {
                 this.inFlightNativeTools.add(update.toolCallId);
@@ -695,7 +704,8 @@ export class AcpTurn {
                     this.tracedToolCallIds.add(update.toolCallId);
                     this.wakeBackgroundWait('resumed', `Background task invoked ${desc.tool}.`);
                     if (isBackgroundSubagentTool(desc.tool, desc.title) && (!isTerminal || status === 'completed')) {
-                        this.onBackgroundSubagent?.();
+                        this.backgroundSubagentCallIds.add(update.toolCallId);
+                        this.onBackgroundSubagent?.(true);
                     }
                     const held = this.recoverNoticeHold();
                     if (held.length > 0 && !this.relaying)
@@ -1017,7 +1027,17 @@ export async function* pumpStep(turn, host, signal) {
             }
             if (heldZeroThoughtText.length > 0 && host.verifyEndTurn !== undefined) {
                 const hadZeroThoughtHold = !sawStepThought && !emittedVisibleText;
-                if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
+                const verdict = await host.verifyEndTurn(hadZeroThoughtHold);
+                if (Boolean(signal?.aborted)) {
+                    host.cancel();
+                    turn.abandon('The harness cancelled this request.');
+                    heldZeroThoughtText = '';
+                    turn.finished = true;
+                    yield* close();
+                    yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
+                    return;
+                }
+                if (verdict === 'degrade') {
                     heldZeroThoughtText = '';
                     turn.finished = true;
                     host.cancel();
