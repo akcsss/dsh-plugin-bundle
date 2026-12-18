@@ -95,15 +95,15 @@
       },
       "versions": [
         {
-          "version": "0.4.5",
-          "publishTimestamp": 1797614748,
+          "version": "0.4.6",
+          "publishTimestamp": 1797616428,
           "engines": {
             "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0"
           },
           "source": {
             "type": "git",
             "url": "https://github.com/lili-luo/dsh-plugin-bundle",
-            "commit": "d56be1626bd2168e81f55a7bc504085ae4ca70c1",
+            "commit": "eb728c7140fdee8ddd97f4ab6a86e9e803759219",
             "path": "dsh-llm-antigravity-acp"
           }
         },
@@ -360,6 +360,19 @@
       },
       "versions": [
         {
+          "version": "0.5.4",
+          "publishTimestamp": 1797615161,
+          "engines": {
+            "dsh": ">=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.3 <0.4.0-0"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "6c8d9b6c64feff978e17bb7dab99e980979aba78",
+            "path": "dsh-mistral-pool"
+          }
+        },
+        {
           "version": "0.5.3",
           "publishTimestamp": 1797480688,
           "engines": {
@@ -434,6 +447,19 @@
         ]
       },
       "versions": [
+        {
+          "version": "1.2.1",
+          "publishTimestamp": 1797615161,
+          "engines": {
+            "dsh": "^0.2.3-alpha.4"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/lili-luo/dsh-plugin-bundle",
+            "commit": "04ac690dfb38bdd1ff7e872003e9652b0fbab4ee",
+            "path": "dsh-tokenscope"
+          }
+        },
         {
           "version": "1.2.0",
           "publishTimestamp": 1797582922,
