@@ -260,8 +260,13 @@ export function apply(ctx, config) {
                 return;
             if (event?.type === 'agent/inbox/spliced') {
                 const data = event.data;
-                if (data?.target === 'next-step' && Array.isArray(data.inserted) && data.inserted.length > 0) {
-                    runtime.notifyNextStepInput(sessionId, data.inserted);
+                if (data?.target === 'next-step') {
+                    if (data.outcome === 'canceled' && typeof data.removedCount === 'number' && data.removedCount > 0) {
+                        runtime.notifyNextStepCanceled(sessionId);
+                    }
+                    if (Array.isArray(data.inserted) && data.inserted.length > 0) {
+                        runtime.notifyNextStepInput(sessionId, data.inserted);
+                    }
                 }
             }
             else if (event?.type === 'turn/end') {

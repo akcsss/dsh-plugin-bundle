@@ -45,6 +45,18 @@ const BACKGROUND_STEER_SOURCES = new Set([
     'time-context',
     'agent-instructions',
     'repeat-tool-reminder',
+    'compaction',
+    'system-reminder',
+    'plugin',
+]);
+/** DSH `ContextFormed` source forms that always denote passive injected context rather than foreground user steering. */
+const PASSIVE_CONTEXT_FORMS = new Set([
+    'instructions',
+    'catalog',
+    'snapshot',
+    'notice',
+    'relay',
+    'recall',
 ]);
 /**
  * Whether one `next-step` inbox message is foreground steering input that should
@@ -55,8 +67,10 @@ const BACKGROUND_STEER_SOURCES = new Set([
 export function isForegroundSteerMessage(message) {
     if (message.role !== 'user')
         return false;
-    const kind = message.source?.kind;
-    if (typeof kind === 'string' && BACKGROUND_STEER_SOURCES.has(kind))
+    const source = message.source;
+    if (typeof source?.kind === 'string' && BACKGROUND_STEER_SOURCES.has(source.kind))
+        return false;
+    if (typeof source?.form === 'string' && PASSIVE_CONTEXT_FORMS.has(source.form))
         return false;
     return true;
 }
