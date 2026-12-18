@@ -690,7 +690,7 @@ window.__ModuleLoader__.load({
           'aria-label': `${props.label} ${current ? current.label : ''}`.trim(),
           // The hover bubble is not reachable from the keyboard, so the row
           // itself carries the same explanation as its accessible description.
-          'aria-description': props.hint || undefined,
+          'aria-description': [props.note, props.hint].filter(Boolean).join(' ') || undefined,
           disabled: props.disabled,
           'data-interactive': 'true',
           className: 'dsh-agy-row',
@@ -703,8 +703,8 @@ window.__ModuleLoader__.load({
               : null),
           h('span', { className: 'dsh-agy-value' }, current ? current.label : '—'),
           chevron(isOpen)),
-        props.note ? h('div', { className: 'dsh-agy-muted', style: { padding: '0 10px 6px' } }, props.note) : null,
-        isOpen ? h('div', { className: 'dsh-agy-options' },
+        props.note && !(menu && isOpen) ? h('div', { className: 'dsh-agy-muted', style: { padding: '0 10px 6px' } }, props.note) : null,
+        isOpen ? h('div', { className: 'dsh-agy-options', ...(menu ? { style: { maxHeight: 'min(158px, 36vh)', overflowY: 'auto' } } : {}) },
           ...props.options.map((option) => h('button', {
             key: String(option.value),
             type: 'button',
@@ -2152,6 +2152,7 @@ window.__ModuleLoader__.load({
       configuredContextWindow: Number(s.configuredContextWindow) || 0,
       contextWindow: Number(s.contextWindow) || 0,
       contextWindows: s.contextWindows,
+      contextLimits: s.contextLimits,
       contextSource: s.contextSource || s.unlock?.status || 'unknown',
     })
     const windowOptions = (snapshot, model) => {
@@ -2169,6 +2170,10 @@ window.__ModuleLoader__.load({
         } else if (value === requested && effective > 0) {
           if (!value) name = `${auto} (${label}${tokens(effective)})`
           else if (effective < value) name += ` → ${label}${tokens(effective)}`
+        } else if ((snapshot?.contextSource === 'official' && value > 786432)
+          || (model?.startsWith('gemini-helium') && value > 512000)
+          || (['locked', 'unknown'].includes(snapshot?.contextSource) && value > 256000)) {
+          name += t(' (capped)', '（受限）')
         }
         return { value, label: name }
       })
@@ -2176,9 +2181,14 @@ window.__ModuleLoader__.load({
     const contextNote = (snapshot, model) => {
       if (!snapshot) return ''
       const { contextSource: source, contextWindow: global, configuredContextWindow: requested } = snapshot
-      if (source === 'pending') return t('Send a message or refresh Antigravity settings to check the CLI.', '发送消息或在 Antigravity 设置中刷新以检测 CLI。')
-      if (source === 'unknown') return t('Could not verify the CLI window. Using a conservative limit; refresh in settings to retry.', '无法确认 CLI 窗口，已采用保守上限。可在设置中刷新重试。')
+      if (source === 'pending' || source === 'unknown') return model
+        ? t('Refresh in Antigravity settings to check the CLI.', '请在 Antigravity 设置中刷新检测。')
+        : t('Click Refresh above to recheck the CLI window.', '点击右上角「刷新」重新检测 CLI 窗口。')
       if (source === 'locked') return t('Legacy CLI: extended context not enabled.', '旧版 CLI 未启用扩展窗口。')
+      const reason = model && snapshot.contextLimits?.[model]
+      if (reason === 'model') return t('Limited by this model.', '已达到该模型的窗口上限。')
+      if (reason === 'account') return t('Limited by a serving account.', '受可用账号的窗口或环境配置限制。')
+      if (reason === 'busy') return t('Waiting for active requests to finish.', '当前请求结束后更新窗口。')
       if (model && snapshot.contextWindows?.[model] < global) return t('Limited by the model or a serving account.', '当前窗口受模型或可用账号限制。')
       if (global > 0 && requested > global) return t('Limited by the ACP compaction policy or your environment.', '受 ACP 压缩策略或环境变量限制。')
       return ''
@@ -2556,6 +2566,9 @@ window.__ModuleLoader__.load({
         h('span', { className: 'dsh-agy-tag', 'data-agy-context-tag': contextSource },
           contextSource === 'pending' || !context?.contextWindow ? '…' : tokens(context.contextWindow)),
         contextSource === 'official' ? h('span', { className: 'dsh-agy-tag' }, t('Official ACP', '官方 ACP')) : null,
+        contextSource === 'unknown' ? h('span', { className: 'dsh-agy-tag' }, t('Fallback', '保守上限')) : null,
+        contextSource === 'locked' ? h('span', { className: 'dsh-agy-tag' }, t('Locked', '未解锁')) : null,
+        contextSource === 'pending' ? h('span', { className: 'dsh-agy-tag' }, t('Pending', '待检测')) : null,
         status && status.unlock && status.unlock.status === 'unlocked' ? h('span', { className: 'dsh-agy-tag' }, t('Unlocked', '已解锁')) : null)
       return h('section', { className: 'antigravity-settings-card' },
         h('div', { className: 'dsh-agy-header' },

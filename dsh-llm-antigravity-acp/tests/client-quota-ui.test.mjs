@@ -984,7 +984,7 @@ test('#23: settings and composer distinguish the official window, model caps, an
   select('gemini-helium'); await flush()
   assert.match(textOf(view.tree), /自动 \(256K\).*账号限制/)
   findOne(view.tree, n => n.props.role === 'menuitem').props.onClick(); await flush()
-  findOne(view.tree, n => n.props.role === 'menuitemradio' && textOf(n) === '900K').props.onClick(); await flush()
+  findOne(view.tree, n => n.props.role === 'menuitemradio' && textOf(n) === '900K（受限）').props.onClick(); await flush()
   assert.match(textOf(view.tree), /900K → 256K/)
   select('gemini-4-carbon'); await flush()
   assert.match(textOf(view.tree), /900K → 786K.*压缩策略/)

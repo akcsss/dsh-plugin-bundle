@@ -1640,6 +1640,7 @@ test('#23: Carbon on agy 1.5.32 uses the official window on the first request, i
   const windows = runtime.configure({ contextWindow: 750000 }).contextWindows
   assert.equal(windows[carbon], 750000)
   assert.equal(windows['gemini-helium'], 512000)
+  assert.equal(runtime.status().contextLimits['gemini-helium'], 'model')
   await collect(adapter.stream({ ...request, sessionId: 'helium', model: 'gemini-helium', reasoningEffort: 'xhigh' }))
   assert.deepEqual(launches, ['512000', '750000'])
   assert.equal(prompts().at(-1).model, 'gemini-helium')
@@ -1662,6 +1663,7 @@ test('changing a window while a tool is parked never drops its result or inflate
   const start = await collect(adapter.stream({ ...base, messages }))
   const [call] = callsOf(start)
   assert.equal(runtime.configure({ contextWindow: 750000 }).contextWindows[base.model], 512000)
+  assert.equal(runtime.status().contextLimits[base.model], 'busy')
   messages.push(assistantFrom('a1', start), tool('t1', call.id, 'done'))
   const resumed = await collect(adapter.stream({ ...base, messages }))
   assert.equal(textOf(resumed), 'RESULT(bash)=done')
@@ -1684,6 +1686,7 @@ test('model inventory, account cap and precise environment override can all narr
   await runtime.ensureReady()
   assert.deepEqual(launches, ['350000'])
   assert.equal(runtime.status().contextWindows[model], 350000)
+  assert.equal(runtime.status().contextLimits[model], 'account')
   runtime.configure({ contextWindow: 750000 })
   runtime.catalog.mergeAccountInventories([[{ id: model, name: 'Gemini Helium' }]], {}, { [model]: 250000 })
   assert.equal(runtime.status().contextWindows[model], 250000)

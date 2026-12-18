@@ -236,22 +236,34 @@ export class AntigravityRuntime {
     }
     /** Safe across failover: an eligible account or its advertised model can only narrow the window. */
     contextWindowFor(model) {
+        return this.modelWindow(model).limit;
+    }
+    modelWindow(model) {
         // Antigravity's documented Helium window differs from the Gemini API raw capacity.
         const modelLimit = model.startsWith('gpt-oss') ? GPT_OSS_CONTEXT_WINDOW
             : /^gemini-helium(?:-|$)/.test(model) ? 512_000 : UNLOCKED_CONTEXT_WINDOW;
         const capacity = Math.min(this.catalog.maxTokensFor(model) || UNLOCKED_CONTEXT_WINDOW, modelLimit);
-        let limit = Math.min(capacity, this.contextWindow());
+        const global = this.contextWindow();
+        let limit = Math.min(capacity, global);
+        let reason = limit < global ? 'model' : 'global';
         for (const slot of this.slots.values()) {
             const { layout, process: proc } = slot;
             if (!layout.enabled || !this.servesModel(layout.id, model) || slotDeniesModel(slot, model))
                 continue;
             const max = Math.min(capacity, slot.maxTokensByModel?.[model] || capacity);
-            limit = Math.min(limit, this.accountWindow(layout, max));
+            const account = this.accountWindow(layout, max);
+            if (account < limit) {
+                limit = account;
+                reason = max === limit ? 'model' : 'account';
+            }
             // A change of env must wait for a parked tool/active turn on the same front.
-            if (proc && this.frontBusy(slot))
-                limit = Math.min(limit, this.frontWindows.get(proc)?.limit ?? limit);
+            const running = proc && this.frontWindows.get(proc);
+            if (running && running.limit < limit && this.frontBusy(slot)) {
+                limit = running.limit;
+                reason = 'busy';
+            }
         }
-        return limit;
+        return { limit, reason };
     }
     /**
      * Effort one family will actually run at: the nearest offered effort, or the
@@ -838,6 +850,7 @@ export class AntigravityRuntime {
     status() {
         const preflight = this.contextProbe.current;
         const sessionHealth = this.collectSessionHealth();
+        const windows = this.catalog.list().map(({ id }) => ({ id, ...this.modelWindow(id) }));
         return {
             displayName: this.displayName(),
             provider: this.host.config.provider,
@@ -852,7 +865,8 @@ export class AntigravityRuntime {
             } : {},
             contextWindow: this.contextWindow(),
             contextSource: preflight?.unlock?.status ?? 'pending',
-            contextWindows: Object.fromEntries(this.catalog.list().map(({ id }) => [id, this.contextWindowFor(id)])),
+            contextWindows: Object.fromEntries(windows.map(({ id, limit }) => [id, limit])),
+            contextLimits: Object.fromEntries(windows.map(({ id, reason }) => [id, reason])),
             configuredContextWindow: this.configuredContextWindow(),
             defaultEffort: this.defaultEffort(),
             longDecodeContinuations: this.longDecodeContinuations(),
