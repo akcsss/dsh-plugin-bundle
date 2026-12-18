@@ -429,16 +429,35 @@ export function nativeBridgeSystemPrompt(rulesText, toolContracts, cwd, cloak = 
     const joined = parts.join('\n\n');
     return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined;
 }
+function classifyMirroredToolCalls(messages) {
+    const waitIds = new Set();
+    const toolIds = new Set();
+    for (const message of messages) {
+        if (message.role !== 'assistant')
+            continue;
+        for (const block of message.content) {
+            if (block.type !== 'tool-call' || block.name !== NATIVE_MIRROR_TOOL_NAME)
+                continue;
+            const parsed = parseMirroredToolArguments(block.arguments);
+            if (parsed.tool === NATIVE_WAIT_TOOL_NAME)
+                waitIds.add(block.id);
+            else
+                toolIds.add(block.id);
+        }
+    }
+    return { waitIds, toolIds };
+}
 /**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
+ * @param preclassified - optional pre-scanned mirrored call IDs for single-message cold replay.
  * @returns transcript lines.
  */
-export function renderTranscript(messages, cloak = false) {
+export function renderTranscript(messages, cloak = false, preclassified) {
     const lines = [];
-    const mirroredWaitIds = new Set();
-    const mirroredToolIds = new Set();
+    const mirroredWaitIds = new Set(preclassified?.waitIds);
+    const mirroredToolIds = new Set(preclassified?.toolIds);
     for (const message of messages) {
         switch (message.role) {
             case 'user':
@@ -647,17 +666,20 @@ async function resolveHistoryImages(kept, input, resolveImage) {
     return attached.reverse();
 }
 function historyTranscript(history, budget, cloak = false) {
+    const mirrorIndex = classifyMirroredToolCalls(history);
     const parts = [];
     let used = 0;
     let dropped = 0;
     for (let index = history.length - 1; index >= 0; index--) {
         const message = history[index];
-        const rendered = renderTranscript([message], cloak);
+        const rendered = renderTranscript([message], cloak, mirrorIndex);
+        if (rendered.length === 0)
+            continue;
         const separator = parts.length === 0 ? 0 : 2;
         const bytes = utf8Bytes(rendered);
         if (used + separator + bytes > budget) {
             if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-                const truncated = truncatedToolTranscript(message, budget, cloak);
+                const truncated = truncatedToolTranscript(message, budget, cloak, mirrorIndex);
                 if (truncated !== undefined) {
                     parts.unshift(truncated);
                     dropped = index;
@@ -680,12 +702,12 @@ function historyTranscript(history, budget, cloak = false) {
     const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`;
     return { text, kept };
 }
-function truncatedToolTranscript(message, budget, cloak = false) {
+function truncatedToolTranscript(message, budget, cloak = false, mirrorIndex) {
     const marker = '\n[tool result truncated to fit the context replay budget]';
     let limit = budget - utf8Bytes(marker);
     for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
         const content = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }];
-        const rendered = renderTranscript([{ ...message, content }], cloak);
+        const rendered = renderTranscript([{ ...message, content }], cloak, mirrorIndex);
         const bytes = utf8Bytes(rendered);
         if (bytes <= budget)
             return rendered;
