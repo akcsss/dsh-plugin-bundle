@@ -9,11 +9,11 @@
 | 目录 | 内容 |
 |---|---|
 | [`dsh-tokenscope`](./dsh-tokenscope) | TokenScope 用量洞察：用日历定位用量高峰，按模型展开供应商明细，支持模型归并、峰谷价与渠道美元估价。独立安装，默认离线，无需计费插件。 |
-| [`dsh-llm-antigravity-acp`](./dsh-llm-antigravity-acp) | 用本机官方 `agy acp` 接入 Antigravity，支持模型选择与账号额度。查询套餐或可选 Cloud Code 额度时读取本机登录凭据，0.4.3 起交由官方 CLI 处理续期。 |
+| [`dsh-llm-antigravity-acp`](./dsh-llm-antigravity-acp) | 用本机官方 `agy acp` 接入 Antigravity，支持 Gemini Helium、模型选择与账号额度。0.4.5 起在 agy ≥ 1.5.32 使用官方上下文策略；查询套餐或可选 Cloud Code 额度时读取本机登录凭据，续期交由官方 CLI 处理。 |
 | [`dsh-llm-devin-acp`](./dsh-llm-devin-acp) | Cognition Devin 一级模型提供方：支持 ACP（`devin acp` 原生执行）与反代（直连 `GetChatMessage`、DSH 执行工具、双上下文 Proxy Fusion、历史图片前缀保活及轻量缓存续期）双引擎、账号全量模型与推理强度、多账号池（浏览器登录 / API Key / 本机登录）与自动换号、实时周配额监控。 |
 | [`dsh-llm-dumate`](./dsh-llm-dumate) | 百度搭子（DuMate）一级模型提供方：精简呈现 8 款实测稳定主力模型（过滤高频秒限流与冗余马甲，全部支持视觉与思考、底层透明路由与双通道 429 自动切换、工具回图）、浏览器一键登录 / Cookie 校验 / 桌面端只读会话、积分余额监控、每日签到及成长计划自动化。 |
 | [`dsh-mistral-pool`](./dsh-mistral-pool) | Mistral Vibe 一级模型供应商与多 Key 池插件：支持官方 `vibe-acp`（`$300` Vibe 池）与直连 HTTP（`$30` Studio 池）一键切换、优先级/权重调度、图形化 Key 管理与 9 款主流模型开箱即用。 |
-| [`agy-context-unlock`](./agy-context-unlock) | 可选的本地解锁脚本。把官方客户端默认的 256K 上下文放到约 1M。它会改写本机 `agy` 二进制，不随插件一起安装。 |
+| [`agy-context-unlock`](./agy-context-unlock) | 旧版 CLI 可选工具，会改写二进制，不随插件安装。新版 agy 无需此脚本。 |
 
 ## 安装
 

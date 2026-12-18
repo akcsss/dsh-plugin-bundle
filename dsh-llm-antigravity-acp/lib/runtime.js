@@ -18,12 +18,13 @@ import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS } from "./config.js";
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from "./conversation.js";
 import { readSubscriptionPlan, VerificationRequiredError } from "./cloudcode.js";
+import { COMPACT_ENV, ContextProbe, officialWindow } from "./context-window.js";
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from "./plan-cache.js";
 import { AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest, renderFullToolContracts, renderTranscript, replayPrompt, splitSystem, UNLOCKED_REPLAY_BUDGET_BYTES, } from "./history.js";
 import { labeled } from "./labels.js";
 import { JsonRpcClosedError, JsonRpcRemoteError } from "./jsonrpc.js";
 import { McpBridge } from "./mcp-bridge.js";
-import { assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
+import { BRIDGE_AGENT, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota } from "./quota.js";
 import { RouteHealth } from "./route-health.js";
 import { RunFingerprintCache } from "./run-fingerprint.js";
@@ -125,13 +126,14 @@ export class AntigravityRuntime {
     planRetryAt = new Map();
     /** Shared in-flight unparameterized `warmup()` pass so concurrent callers join instead of spawning duplicate ACP processes. */
     warmupInFlight;
-    /** Shared binary-level preflight (`agy --version` and unlock patch), avoiding concurrent writes to `agy.exe` on Windows. */
-    binaryPreflight;
+    contextProbe;
+    frontWindows = new WeakMap();
     disposed = false;
     disposing;
     /** @param host - host services. */
     constructor(host) {
         this.host = host;
+        this.contextProbe = new ContextProbe(host.config, host.runCommand);
         const layouts = this.resolveLayouts(host.config);
         this.pool = new AccountPool(layouts);
         for (const layout of layouts) {
@@ -209,58 +211,47 @@ export class AntigravityRuntime {
     configuredContextWindow() {
         return this.overrides.contextWindow ?? current(this.host.config.contextWindow);
     }
-    effectiveContextCeiling() {
-        return this.primaryPreflight()?.unlock.status === 'unlocked'
-            ? UNLOCKED_CONTEXT_WINDOW
-            : LOCKED_CONTEXT_WINDOW;
+    /** Metadata calls only probe the version; a missing executable must not hide the model picker. */
+    async prepareContext() {
+        if (this.disposed || !this.pool.list().some(layout => layout.enabled))
+            return;
+        await this.contextProbe.inspect('metadata').catch(() => undefined);
     }
-    cappedConfiguredContextWindow() {
-        const configured = this.configuredContextWindow();
-        if (configured <= 0)
-            return 0;
-        const preflight = this.primaryPreflight();
-        if (preflight === undefined || preflight.unlock.status === 'unlocked')
-            return configured;
-        return Math.min(configured, LOCKED_CONTEXT_WINDOW);
+    accountWindow(layout, capacity = UNLOCKED_CONTEXT_WINDOW) {
+        const env = layout.env[COMPACT_ENV] ?? process.env[COMPACT_ENV];
+        const target = this.contextProbe.current?.unlock?.status === 'official'
+            ? officialWindow(this.configuredContextWindow(), env, capacity)
+            : this.contextWindow();
+        return Math.min(this.contextWindow(), target, layout.contextWindow || target, capacity);
     }
-    /**
-     * Declared context window of every family.
-     * Caps explicit overrides above 256K once preflight observes that the binary
-     * is not verified unlocked (`locked` or `unknown`), preventing premature
-     * context overflow on unpatched hosts while preserving unlocked 900K/1M.
-     * @returns tokens.
-     */
+    /** Global policy before account, model and live-process constraints. */
     contextWindow() {
-        const configured = this.cappedConfiguredContextWindow();
-        if (configured > 0)
-            return configured;
-        return this.effectiveContextCeiling();
+        const configured = this.configuredContextWindow();
+        const source = this.contextProbe.current?.unlock?.status;
+        if (source === 'official')
+            return officialWindow(configured, process.env[COMPACT_ENV]);
+        if (source === 'unlocked')
+            return configured || UNLOCKED_CONTEXT_WINDOW;
+        return Math.min(configured || LOCKED_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW);
     }
-    /**
-     * Declared context window of one family: a global default, narrowed by every
-     * account that can serve the model. An account may only shrink the window,
-     * never widen it beyond the global value. Claude 5.5 shares the 1M pool when
-     * the binary is unlocked; GPT-OSS 120B keeps its own 128K-class window.
-     * @param model - family id.
-     * @returns tokens.
-     */
+    /** Safe across failover: an eligible account or its advertised model can only narrow the window. */
     contextWindowFor(model) {
-        const fallback = this.baseContextWindow(model);
-        const candidates = this.pool.list().filter(layout => layout.enabled && this.servesModel(layout.id, model));
-        if (candidates.length === 0)
-            return fallback;
-        const windows = candidates.map(layout => layout.contextWindow > 0 ? Math.min(layout.contextWindow, fallback) : fallback);
-        return Math.min(...windows);
-    }
-    baseContextWindow(model) {
-        const configured = this.cappedConfiguredContextWindow();
-        if (configured > 0)
-            return configured;
-        if (model.startsWith('gpt-oss'))
-            return GPT_OSS_CONTEXT_WINDOW;
-        const discovered = this.catalog.maxTokensFor(model);
-        const ceiling = this.effectiveContextCeiling();
-        return discovered !== undefined && discovered > 0 ? Math.min(discovered, ceiling) : ceiling;
+        // Antigravity's documented Helium window differs from the Gemini API raw capacity.
+        const modelLimit = model.startsWith('gpt-oss') ? GPT_OSS_CONTEXT_WINDOW
+            : /^gemini-helium(?:-|$)/.test(model) ? 512_000 : UNLOCKED_CONTEXT_WINDOW;
+        const capacity = Math.min(this.catalog.maxTokensFor(model) || UNLOCKED_CONTEXT_WINDOW, modelLimit);
+        let limit = Math.min(capacity, this.contextWindow());
+        for (const slot of this.slots.values()) {
+            const { layout, process: proc } = slot;
+            if (!layout.enabled || !this.servesModel(layout.id, model) || slotDeniesModel(slot, model))
+                continue;
+            const max = Math.min(capacity, slot.maxTokensByModel?.[model] || capacity);
+            limit = Math.min(limit, this.accountWindow(layout, max));
+            // A change of env must wait for a parked tool/active turn on the same front.
+            if (proc && this.frontBusy(slot))
+                limit = Math.min(limit, this.frontWindows.get(proc)?.limit ?? limit);
+        }
+        return limit;
     }
     /**
      * Effort one family will actually run at: the nearest offered effort, or the
@@ -830,12 +821,6 @@ export class AntigravityRuntime {
                 ? { subscriptionName: slot.subscriptionName } : {}),
         };
     }
-    primaryPreflight() {
-        for (const slot of this.slots.values())
-            if (slot.preflight !== undefined)
-                return slot.preflight;
-        return undefined;
-    }
     overallState() {
         const states = [...this.slots.values()].map(slot => slot.state);
         if (states.includes('ready'))
@@ -851,7 +836,7 @@ export class AntigravityRuntime {
      * @returns the status snapshot.
      */
     status() {
-        const preflight = this.primaryPreflight();
+        const preflight = this.contextProbe.current;
         const sessionHealth = this.collectSessionHealth();
         return {
             displayName: this.displayName(),
@@ -862,10 +847,12 @@ export class AntigravityRuntime {
             ...preflight !== undefined ? {
                 binary: preflight.binary,
                 version: preflight.version,
-                home: preflight.home,
-                unlock: preflight.unlock,
+                home: this.primaryHome,
+                ...preflight.unlock ? { unlock: preflight.unlock } : {},
             } : {},
             contextWindow: this.contextWindow(),
+            contextSource: preflight?.unlock?.status ?? 'pending',
+            contextWindows: Object.fromEntries(this.catalog.list().map(({ id }) => [id, this.contextWindowFor(id)])),
             configuredContextWindow: this.configuredContextWindow(),
             defaultEffort: this.defaultEffort(),
             longDecodeContinuations: this.longDecodeContinuations(),
@@ -1199,9 +1186,42 @@ export class AntigravityRuntime {
         }
         return false;
     }
-    async ensureSlotReady(slot, preferredCwd) {
+    frontBusy(slot, opening) {
+        for (const conv of this.conversations.values()) {
+            if (conv.accountId !== slot.layout.id)
+                continue;
+            if ((conv.opening && conv !== opening) || conv.turn !== undefined)
+                return true;
+        }
+        return false;
+    }
+    /** A CLI environment is fixed at spawn. Preserve resumable sessions, never interrupt a live turn. */
+    retireStaleFront(slot, opening) {
+        const proc = slot.process;
+        const cli = this.contextProbe.current;
+        if (!proc || !cli?.unlock || slot.starting || this.frontBusy(slot, opening))
+            return;
+        const launch = this.frontWindows.get(proc);
+        if (launch?.version === cli.version && launch.binary === cli.binary && launch.limit === this.accountWindow(slot.layout))
+            return;
+        for (const conv of this.conversations.values()) {
+            if (conv.process !== proc)
+                continue;
+            this.persistConversation(conv);
+            void this.resetSession(conv, true);
+        }
+        slot.process = undefined;
+        slot.state = 'idle';
+        slot.frontCwd = undefined;
+        void proc.stop();
+    }
+    async ensureSlotReady(slot, preferredCwd, opening) {
         if (this.disposed)
             throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT');
+        if (slot.process?.alive && !this.frontBusy(slot, opening)) {
+            await this.ensureBinaryPreflight();
+            this.retireStaleFront(slot, opening);
+        }
         const activeMode = this.engineMode();
         if (slot.engineMode !== undefined && slot.engineMode !== activeMode) {
             this.stopSlotProcess(slot, 'Antigravity engine mode changed; restarting ACP front.');
@@ -1230,13 +1250,26 @@ export class AntigravityRuntime {
      * @param accountId - optional single account to refresh.
      * @returns resolves when discovery finished.
      */
-    async warmup(accountId) {
+    async warmup(accountId, refreshContext = false) {
         if (this.disposed)
             return;
         // Nothing to discover while the account list is empty; the provider stays
         // idle until the settings page adds an account.
         if (this.pool.list().length === 0)
             return;
+        if (refreshContext) {
+            try {
+                await this.ensureBinaryPreflight(true);
+            }
+            catch (error) {
+                this.lastError = error instanceof Error ? error.message : String(error);
+                this.notifyModelsChanged();
+                throw error;
+            }
+            for (const slot of this.slots.values())
+                this.retireStaleFront(slot);
+            this.notifyModelsChanged();
+        }
         if (accountId !== undefined) {
             const target = this.slotFor(accountId);
             target.email = await readAccountEmail(target.layout, this.host.runCommand).catch(() => undefined);
@@ -1817,7 +1850,7 @@ export class AntigravityRuntime {
             this.dropTurn(conv, 'Session engine mode, prompt cloaking, or working directory changed; rebuilding ACP session.');
             await this.resetSession(conv);
         }
-        const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined);
+        const proc = await this.ensureSlotReady(slot, desiredMode === 'native' ? preferredNativeCwd : undefined, conv);
         const engineMode = slot.engineMode ?? desiredMode;
         const activeCloak = this.effectivePromptCloak(engineMode);
         if (engineMode !== desiredMode || activeCloak !== promptCloak) {
@@ -2270,15 +2303,20 @@ export class AntigravityRuntime {
                 ...(engineMode === 'bridge' ? ['--override_user_agent_name', 'antigravity'] : []),
                 '--log-file', preflight.logFile,
             ];
+            const limit = this.accountWindow(slot.layout);
+            const env = preflight.unlock.status === 'official'
+                ? { ...slot.env, [COMPACT_ENV]: String(limit) }
+                : slot.env;
             proc = new AcpProcess({
                 argv,
                 cwd: frontCwd,
                 spawn: this.host.spawnAcp,
-                env: slot.env,
+                env,
                 clientName: engineMode === 'native' ? NATIVE_ACP_CLIENT_NAME : ACP_CLIENT_NAME,
                 clientVersion: engineMode === 'native' ? this.fingerprints.pluginVersion() : acpClientVersion(preflight.version),
                 log: message => this.host.log.warn(message),
             });
+            this.frontWindows.set(proc, { version: preflight.version, binary: preflight.binary, limit });
             proc.onExit(error => this.onProcessExit(proc, error));
             await proc.start(120_000);
             if (this.disposed) {
@@ -2317,36 +2355,22 @@ export class AntigravityRuntime {
             throw mapError(error);
         }
     }
-    ensureBinaryPreflight() {
-        const config = this.host.config;
-        const key = `${config.command}|${config.patchScript}|${String(config.autoPatch)}`;
-        if (this.binaryPreflight?.key === key)
-            return this.binaryPreflight.promise;
-        const promise = (async () => {
-            const binary = resolveAgyBinary(config.command);
-            this.binary = binary;
-            const version = await readVersion(binary, this.host.runCommand);
-            assertSupportedAgyVersion(version, binary);
-            const script = config.patchScript.length > 0 ? config.patchScript : defaultPatchScript();
-            const unlock = await checkUnlock(binary, script, config.autoPatch, this.host.runCommand);
-            return { binary, version, unlock };
-        })().catch((error) => {
-            if (this.binaryPreflight?.promise === promise)
-                this.binaryPreflight = undefined;
-            throw error;
-        });
-        this.binaryPreflight = { key, promise };
-        return promise;
+    async ensureBinaryPreflight(refresh = false) {
+        const { binary, version, unlock } = await this.contextProbe.inspect(refresh ? 'refresh' : 'start');
+        if (!unlock)
+            throw new Error('Antigravity context check did not complete');
+        this.binary = binary;
+        return { binary, version, unlock };
     }
-    runPreflightSlot(slot, engineMode = this.engineMode()) {
-        if (slot.preflight !== undefined)
-            return Promise.resolve(slot.preflight);
+    async runPreflightSlot(slot, engineMode = this.engineMode()) {
+        const { binary, version, unlock } = await this.ensureBinaryPreflight();
+        if (slot.preflight?.unlock === unlock)
+            return slot.preflight;
         slot.preflightPromise ??= (async () => {
-            const { binary, version, unlock } = await this.ensureBinaryPreflight();
             this.host.log.info(`antigravity-acp: [${slot.layout.id}] ${unlock.detail}`);
             const configuredWindow = this.configuredContextWindow();
-            if (configuredWindow > LOCKED_CONTEXT_WINDOW && unlock.status !== 'unlocked') {
-                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${LOCKED_CONTEXT_WINDOW} while agy context unlock status is ${unlock.status} (${unlock.detail})`);
+            if (configuredWindow > this.contextWindow()) {
+                this.host.log.warn(`antigravity-acp: [${slot.layout.id}] contextWindow ${configuredWindow} capped at ${this.contextWindow()} (${unlock.status})`);
             }
             await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode);
             const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined);

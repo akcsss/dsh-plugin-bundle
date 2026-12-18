@@ -115,11 +115,11 @@ export interface Config {
    * advertises. Empty offers every advertised family.
    */
   visibleModels: string[]
-  /** Declared context window in tokens; 0 selects 1,048,576 for an unlocked binary and 256,000 otherwise. */
+  /** 0 = auto: official ACP target (normally 512K), verified legacy 1M or conservative 256K. */
   contextWindow: Volatile<number>
   /** Effort applied when a request carries none. */
   defaultEffort: Volatile<Effort>
-  /** Check the binary with the local context-unlock script before starting ACP, and apply it when needed. */
+  /** Legacy CLI only. agy >= 1.5.32 uses official ACP compaction instead of the local script. */
   autoPatch: boolean
   /** Context-unlock script; empty uses `~/.gemini/antigravity/tools/agy-patch.py`. */
   patchScript: string

@@ -1,6 +1,8 @@
 # agy-context-unlock
 
-把本机官方 Antigravity 客户端的上下文窗口从默认 256K 放到约 1M（983,040），并同步解除单条用户消息 64K（192KB）截断上限。支持 macOS（arm64 / x86-64）、Linux（x86-64 / arm64）与 Windows（x86-64 / arm64），要求 `agy >= 1.5.0`。
+> **旧版工具。** 从 Antigravity ACP 插件 0.4.5 起，`agy >= 1.5.32` 使用[官方 ACP 压缩配置](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.32)，不会调用此脚本。Windows x64 的 1.5.32 和 1.6.0 未通过本脚本的只读预检。新版 CLI 请参阅[插件窗口说明](../dsh-llm-antigravity-acp#上下文窗口)。以下说明仅针对旧版，不适用于新版本或所有构建。
+
+此工具针对旧版 Antigravity 客户端的上下文和单条用户消息限制。脚本上次标注的验证范围止于 1.5.21。
 
 这个目录不进 DSH 插件安装包。只运行这里的脚本才会改写本机官方 `agy` 二进制。`agy` 或 Antigravity 桌面端升级后，新二进制会回到 256K，要再运行一次。
 
@@ -55,7 +57,7 @@ python agy-patch.py `
 
 ## 升级后自动再解锁（macOS）
 
-Windows / Linux 下使用 DSH 插件时，插件自带的 `autoPatch` 会在每次启动 `agy acp` 前自动检查并补打补丁。
+Windows / Linux 下，插件仅为旧版 CLI 保留 `autoPatch` 选项。新版 CLI 使用官方配置。
 
 macOS 下若同时使用官方终端与桌面客户端，可用 `agy-autopatch.py` 配合 `launchd` 自动重打补丁：它先做 `--dry-run`，仅在二进制回到官方原版时写入，并向当前桌面端 `language_server` 发送一次 `SIGTERM` 触发热重载。
 

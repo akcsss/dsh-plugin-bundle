@@ -703,6 +703,7 @@ window.__ModuleLoader__.load({
               : null),
           h('span', { className: 'dsh-agy-value' }, current ? current.label : '—'),
           chevron(isOpen)),
+        props.note ? h('div', { className: 'dsh-agy-muted', style: { padding: '0 10px 6px' } }, props.note) : null,
         isOpen ? h('div', { className: 'dsh-agy-options' },
           ...props.options.map((option) => h('button', {
             key: String(option.value),
@@ -1245,6 +1246,10 @@ window.__ModuleLoader__.load({
       const pVal = clampInt(draft.priority, 1, 999, 1)
       const wVal = clampInt(draft.weight, 1, 100, 1)
       const setDraft = (patch) => props.onDraftChange(patch)
+      const globalWindow = props.context?.contextWindow
+      const accountWindowNote = globalWindow && props.context.contextSource !== 'pending'
+        ? t(`Global ceiling: ${tokens(globalWindow)}. Accounts can only lower it.`, `全局上限 ${tokens(globalWindow)}，账号只能调低窗口。`)
+        : t('Auto follows the global window.', '自动跟随全局窗口。')
 
       return h(Modal, {
         open: true,
@@ -1366,7 +1371,8 @@ window.__ModuleLoader__.load({
             disabled: busy,
             onClick: () => setDraft({ contextWindow: option.value }),
             style: { fontWeight: draft.contextWindow === option.value ? 500 : 400 },
-          }, option.value === 0 ? t('Follow global default', '跟随全局默认') : option.label))),
+          }, option.value === 0 ? t('Follow global default', '跟随全局默认') : option.label)),
+          h('span', { className: 'dsh-agy-muted', 'data-agy-context-note': 'account', style: { flexBasis: '100%' } }, accountWindowNote)),
         h(MS.ModelSelectionBlock, {
           adapter: antigravityAccountAdapter(props.client, row.id, t('Routable models', '账号调度模型')),
           disabled: busy,
@@ -1771,6 +1777,7 @@ window.__ModuleLoader__.load({
           busy,
           runningKind: activeEditorRow !== null && busyId === activeEditorRow.id ? pending.kind : null,
           client: props.client,
+          context: props.context,
           error: activeEditorRow === null ? null : (rowErrors[activeEditorRow.id] || null),
           onClose: closeEditor,
           onSave: () => { void saveEditor(activeEditorRow) },
@@ -1899,7 +1906,7 @@ window.__ModuleLoader__.load({
       }, [open])
 
       if (!active) return null
-      // Route health covers Gemini 4 flagship families (Hydrogen, Neon, Carbon, and Argon).
+      // Route health requires family-specific calibrated signals; Helium shares quota, not this fingerprint.
       const isFlagship = /argon|carbon|hydrogen|neon/i.test(String((selection && selection.model) || ''))
       const healthMap = runtimeStatus && runtimeStatus.sessionHealth && typeof runtimeStatus.sessionHealth === 'object'
         ? runtimeStatus.sessionHealth
@@ -2140,13 +2147,46 @@ window.__ModuleLoader__.load({
           : null)
     }
 
-    /** Context-window choices, shared by the Settings row and the menu row. */
-    const windowOptions = () => [
-      { value: 0, label: t('Auto (1M)', '自动 (1M)') },
-      { value: 900000, label: '900K' },
-      { value: 512000, label: '512K' },
-      { value: 256000, label: '256K' },
-    ]
+    // Never turn the requested preference into a capacity. Older hosts only know the global value.
+    const contextSnapshotOf = (s) => s && ({
+      configuredContextWindow: Number(s.configuredContextWindow) || 0,
+      contextWindow: Number(s.contextWindow) || 0,
+      contextWindows: s.contextWindows,
+      contextSource: s.contextSource || s.unlock?.status || 'unknown',
+    })
+    const windowOptions = (snapshot, model) => {
+      const requested = snapshot?.configuredContextWindow || 0
+      const perModel = model && snapshot?.contextWindows?.[model]
+      const effective = perModel || snapshot?.contextWindow
+      const label = model && !perModel ? t('global ', '全局 ') : ''
+      const auto = t('Auto', '自动')
+      const values = [0, 900000, 750000, 512000, 256000]
+      if (!values.includes(requested)) values.push(requested)
+      return values.map(value => {
+        let name = value ? tokens(value) : auto
+        if (value === requested && snapshot?.contextSource === 'pending') {
+          name += t(' · pending', ' · 待检测')
+        } else if (value === requested && effective > 0) {
+          if (!value) name = `${auto} (${label}${tokens(effective)})`
+          else if (effective < value) name += ` → ${label}${tokens(effective)}`
+        }
+        return { value, label: name }
+      })
+    }
+    const contextNote = (snapshot, model) => {
+      if (!snapshot) return ''
+      const { contextSource: source, contextWindow: global, configuredContextWindow: requested } = snapshot
+      if (source === 'pending') return t('Send a message or refresh Antigravity settings to check the CLI.', '发送消息或在 Antigravity 设置中刷新以检测 CLI。')
+      if (source === 'unknown') return t('Could not verify the CLI window. Using a conservative limit; refresh in settings to retry.', '无法确认 CLI 窗口，已采用保守上限。可在设置中刷新重试。')
+      if (source === 'locked') return t('Legacy CLI: extended context not enabled.', '旧版 CLI 未启用扩展窗口。')
+      if (model && snapshot.contextWindows?.[model] < global) return t('Limited by the model or a serving account.', '当前窗口受模型或可用账号限制。')
+      if (global > 0 && requested > global) return t('Limited by the ACP compaction policy or your environment.', '受 ACP 压缩策略或环境变量限制。')
+      return ''
+    }
+    const windowHintProps = () => ({ hint: t(
+      'Auto uses the CLI policy (normally 512K for agy 1.5.32+). A lower model or account limit takes precedence. Changes apply after active requests finish.',
+      '自动跟随 CLI 策略（agy 1.5.32 起通常为 512K）。模型或账号上限更低时取较小值。正在运行的请求结束后生效。',
+    ) })
 
     /** Route-health intervention levels for Gemini 4 Argon / Carbon steps the fingerprint flags. */
     const degradeOptions = () => [
@@ -2379,40 +2419,24 @@ window.__ModuleLoader__.load({
       { value: 8, label: t('8x', '8 段') },
     ]
 
-    // Cache the window preference, never provider identity: another Host on
-    // this origin may have registered the same model under a different id.
-    const SETTINGS_STORAGE_KEY = 'dsh.antigravity.settings.v1'
-    const readStoredSettings = () => {
-      try {
-        const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(SETTINGS_STORAGE_KEY)
-        const parsed = raw === null ? null : JSON.parse(raw)
-        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
-      } catch { return null }
-    }
     const createSettingsStore = () => {
-      const stored = readStoredSettings()
       const listeners = new Set()
       const store = {
-        current: stored === null ? null : {
-          configuredContextWindow: Number(stored.configuredContextWindow) || 0,
-        },
+        current: null,
         subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
         getSnapshot: () => store.current,
         notify: () => { for (const listener of [...listeners]) listener() },
       }
       return store
     }
-    /** Remember the settings-bearing half of a status snapshot. */
+    /** Adopt the latest status snapshot; effective context state is never cached across loads. */
     const rememberSettings = (settingsStore, status) => {
       if (!settingsStore || !status || typeof status !== 'object') return
       const previous = settingsStore.current
       const provider = typeof status.provider === 'string' && status.provider || previous?.provider || PROVIDER
-      const configuredContextWindow = Number.isFinite(status.configuredContextWindow) ? status.configuredContextWindow : previous?.configuredContextWindow ?? 0
-      if (previous?.provider === provider && previous.configuredContextWindow === configuredContextWindow) return
-      settingsStore.current = { provider, configuredContextWindow }
-      try {
-        if (typeof localStorage !== 'undefined') localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ configuredContextWindow }))
-      } catch { /* storage may be unavailable; the in-memory copy still serves */ }
+      const next = { provider, ...contextSnapshotOf(status) }
+      if (JSON.stringify(previous) === JSON.stringify(next)) return
+      settingsStore.current = next
       settingsStore.notify()
     }
 
@@ -2520,6 +2544,8 @@ window.__ModuleLoader__.load({
       // Outside pointerdown or Escape collapses the open settings sub-list.
       useDismissOpenKey(openKey, setOpenKey, rootRef, null)
       const stateText = status ? { idle: t('Idle', '待命'), starting: t('Starting', '启动中'), ready: t('Connected', '已连接'), error: t('Error', '异常') }[status.state] : '…'
+      const context = contextSnapshotOf(status)
+      const contextSource = context?.contextSource
       // Status row: a semantic-color dot badge plus version / context / unlock
       // tags. All decoration is text-free so textOf() stays readable.
       const statusBadges = h('span', { className: 'dsh-agy-stack', style: { justifyContent: 'flex-end', alignItems: 'center', gap: 8 } },
@@ -2527,7 +2553,9 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-agy-dot', style: { background: stateDotColor(status && status.state) } }),
           stateText),
         h('span', { className: 'dsh-agy-tag' }, `v${(status && status.version) || '—'}`),
-        h('span', { className: 'dsh-agy-tag' }, tokens((status && status.contextWindow) || 0)),
+        h('span', { className: 'dsh-agy-tag', 'data-agy-context-tag': contextSource },
+          contextSource === 'pending' || !context?.contextWindow ? '…' : tokens(context.contextWindow)),
+        contextSource === 'official' ? h('span', { className: 'dsh-agy-tag' }, t('Official ACP', '官方 ACP')) : null,
         status && status.unlock && status.unlock.status === 'unlocked' ? h('span', { className: 'dsh-agy-tag' }, t('Unlocked', '已解锁')) : null)
       return h('section', { className: 'antigravity-settings-card' },
         h('div', { className: 'dsh-agy-header' },
@@ -2568,7 +2596,9 @@ window.__ModuleLoader__.load({
             }) : null,
             h(ChoiceRow, {
               label: t('Window', '上下文窗口'),
-              options: windowOptions(),
+              ...windowHintProps(),
+              options: windowOptions(context),
+              note: contextNote(context),
               value: status.configuredContextWindow ?? 0,
               disabled: busy,
               open: openKey === 'window',
@@ -2623,7 +2653,7 @@ window.__ModuleLoader__.load({
             disabled: busy,
             onStatus: adoptStatus,
           }) : null,
-          status ? h(AccountsPanel, { accounts: status.accounts, client: props.client, onStatus: adoptStatus }) : null),
+          status ? h(AccountsPanel, { accounts: status.accounts, client: props.client, onStatus: adoptStatus, context }) : null),
         error ? h('div', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 12 } }, error) : null)
     }
 
@@ -2643,11 +2673,14 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null)
       const contextButtonRef = React.useRef(null)
       React.useEffect(() => {
-        if (!active) return undefined
+        if (!active || busy) return undefined
         let live = true
-        props.client.statusNow().then((s) => { if (live) rememberSettings(settingsStore, s) }).catch(() => { /* keep the last observation */ })
+        const current = settingsStore.current
+        props.client.statusNow().then(s => {
+          if (live && current === settingsStore.current) rememberSettings(settingsStore, s)
+        }).catch(() => { /* keep the last observation */ })
         return () => { live = false }
-      }, [active, props.client, settingsStore])
+      }, [active, selection?.model, openKey, busy, props.client, settingsStore])
       // Leaving the menu or locking the rows collapses any open panel.
       React.useEffect(() => {
         if (!active || props.locked) setOpenKey(null)
@@ -2679,11 +2712,14 @@ window.__ModuleLoader__.load({
           fail(error instanceof Error ? error.message : String(error))
         }).finally(() => setBusy(false))
       }
+      const model = selection && selection.model
       return h('div', { className: 'dsh-agy-list', ref: rootRef, onKeyDown },
         h(ChoiceRow, {
           menu: true,
           label: t('Context', '上下文'),
-          options: windowOptions(),
+          ...windowHintProps(),
+          options: windowOptions(settings, model),
+          note: contextNote(settings, model),
           value: settings.configuredContextWindow,
           disabled: props.locked || busy,
           open: openKey === 'context',

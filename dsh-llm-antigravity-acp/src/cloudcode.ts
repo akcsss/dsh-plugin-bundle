@@ -419,6 +419,7 @@ function stripEffortLabel(displayName: string): string {
 }
 
 const DEFAULT_FAMILY_DISPLAY_NAMES: Record<string, string> = {
+  'gemini-helium': 'Gemini Helium',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
   'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-carbon': 'Gemini 4 Carbon',
@@ -565,9 +566,9 @@ export function deriveAccountModels(
 
   // If upstream granted Argon via a dedicated Pro group or Ultra tier without
   // listing split Argon entries in `models`, inject `gemini-4-argon` (matching
-  // Antigravity-Manager lines 715-791) unless the account already lists newer Gemini 4 models.
-  const hasNewerGemini4 = models.some(m => /hydrogen|neon/i.test(m.id))
-  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini4)) {
+  // Antigravity-Manager lines 715-791) unless the account already lists newer Gemini flagship models.
+  const hasNewerGemini = models.some(m => /hydrogen|neon|helium/i.test(m.id))
+  if (argonEligible && !models.some(m => /argon/i.test(m.id)) && rawModels.length > 0 && (summaryGroups.some(isGroupArgon) || !hasNewerGemini)) {
     models.unshift({ id: 'gemini-4-argon', name: 'Gemini 4 Argon' })
     effortsByModel['gemini-4-argon'] = ['low', 'medium', 'high']
     maxTokensByModel['gemini-4-argon'] = 1_048_576
@@ -605,6 +606,7 @@ function summarizeClaudeGptLabel(models: readonly CatalogModel[]): string {
 }
 
 function summarizeGeminiLabel(models: readonly CatalogModel[], includeArgon: boolean): string {
+  const hasHelium = models.some(m => m.id.toLowerCase().startsWith('gemini-helium'))
   const hasHydrogen = models.some(m => m.id.toLowerCase().startsWith('gemini-4-hydrogen'))
   const hasNeon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-neon'))
   const hasCarbon = models.some(m => m.id.toLowerCase().startsWith('gemini-4-carbon'))
@@ -614,7 +616,11 @@ function summarizeGeminiLabel(models: readonly CatalogModel[], includeArgon: boo
   if (hasHydrogen) g4.push('Hydrogen')
   if (hasNeon) g4.push('Neon')
   if (hasCarbon) g4.push('Carbon')
-  if (includeArgon && (hasArgon || (!hasHydrogen && !hasNeon))) g4.push('Argon')
+  if (includeArgon && (hasArgon || (!hasHydrogen && !hasNeon && !hasHelium))) g4.push('Argon')
+  if (hasHelium) {
+    const base = `Gemini ${['Helium', ...g4].join(' / ')}`
+    return hasFlash38 ? `${base} / 3.8` : base
+  }
   if (g4.length > 0) {
     return hasFlash38 ? `Gemini 4 ${g4.join(' / ')} / 3.8` : `Gemini 4 ${g4.join(' / ')}`
   }

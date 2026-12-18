@@ -438,7 +438,7 @@ export class AntigravityRemote extends TypertRemoteService {
    */
   async warmup(request?: QuotaRequest): Promise<RuntimeStatus> {
     try {
-      await this.options.runtime.warmup(request?.accountId)
+      await this.options.runtime.warmup(request?.accountId, true)
     } catch (_warmupFailure) {
       // The failure is reported through the returned status.
     }

@@ -1,6 +1,8 @@
 # dsh-llm-antigravity-acp
 
-把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用；工具、权限、压缩、子代理全部由 DSH 负责。
+把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
+
+**0.4.5**：支持 Gemini Helium 的四档推理。agy 1.5.32 及以上直接使用官方 ACP 压缩配置，无需安装额外脚本。见[上下文窗口](#上下文窗口)。
 
 ## 使用前请先看
 
@@ -90,7 +92,7 @@ agy acp --agent dsh-bridge
 
 | 能力 | 实现 |
 |---|---|
-| 上下文窗口 | 按模型分别声明：Gemini 4（Hydrogen / Neon / Carbon / Argon）、Gemini 3.8 Flash 与 Claude 5.5 在解锁后为 `1,048,576`（输入、思考、输出共享）；未解锁时统一按 `256,000`。不预扣 `defaultMaxTokens`；DSH 默认在窗口的 80% 触发压缩。解锁脚本同步打开 Gate 4A/4B（解除 `getMaxTokensForStep` 与 `DefaultSerializer.stepToMessage` 原 64K / 192KB 单步 `USER_INPUT` 上限），支持完整重放大体量历史上下文 |
+| 上下文窗口 | 设置页显示全局窗口，模型菜单显示按模型与账号收窄后向 DSH 声明的值。CLI 的自动压缩和单条消息限制另算。 |
 | 思考强度 | 按模型能力声明 `Low` / `Medium` / `High` / `XHigh` / `Max`（例如 `Gemini 4 Hydrogen` 与 `Gemini 4 Neon` 支持 `Low` / `Medium` / `High` / `XHigh`，`Claude 5.5` 支持 `Low` / `Medium` / `High` / `Max`），映射 ACP `thought_level`，同会话内切换不重建 |
 | 思考流 | `agent_thought_chunk` → reasoning 块 |
 | 用量与上下文表盘 | 经 `node:sqlite` 只读读取本机 `$home/agy/conversations/<sessionId>.db`，以每次生成的 `gen_metadata` 账单为用量来源，在每个 `tool-calls` 步与最终 `stop` 步逐步上报真实单步不相交 `TokenUsage`（`inputTokens` 为未命中缓存输入，缓存读/写与输出独立计入总量，首步无命中时显式携带 `cacheReadTokens: 0`），直接点亮 DSH 多步用量面板与底部圆环 `ContextMeter`。每步用量同时带 `decodeMs`（该步内各次模型调用的输出流式时长之和，不含首字延迟和 agy 执行工具的时间），DSH 底部 tok/s 据此计算，Antigravity 执行模式下也反映真实生成速度。每轮结束时插件从 `steps` 表补报本轮尾部没被 `gen_metadata` 覆盖的完成步，并记一条 `antigravity-acp: usage-gap` 日志；老版本 `agy` 没有 `gen_metadata` 表时直接读 `steps`（`step_type = 15` Protobuf `ModelUsageStats`）；无会话库环境自动回退至轮末归一化用量 |
@@ -140,17 +142,25 @@ cd ../..
 pnpm dsh plugin --profile web add ./plugins/dsh-llm-antigravity-acp
 ```
 
-重启 Web 后，在模型选择器的 **Antigravity** 分组中选择模型，并在右侧选择思考档位。
+重启 Web 后，在模型选择器的 **Antigravity** 分组中选择模型，并在右侧选择思考档位。模型和档位以当前账号的 ACP 或 Cloud Code 目录为准。使用 `visibleModels` 白名单的用户请同时检查供应商和账号两级是否勾选了 `gemini-helium`。
 
-| 模型 | 上下文 | 思考档位 |
+| 模型 | 模型 ID | 思考档位 |
 |---|---|---|
-| Gemini 4 Hydrogen | 1,048,576（解锁后；未解锁 256,000） | Low / Medium / High / XHigh |
-| Gemini 4 Neon | 1,048,576（解锁后；未解锁 256,000；Ultra 专属） | Low / Medium / High / XHigh |
-| Gemini 4 Carbon | 1,048,576（解锁后；未解锁 256,000；Ultra 专属） | Low / Medium / High |
-| Claude Opus 5.5 | 1,048,576（解锁后；未解锁 256,000；Ultra 专属） | Low / Medium / High / Max |
-| Claude Sonnet 5.5 | 1,048,576（解锁后；未解锁 256,000；Ultra 专属） | Low / Medium / High / Max |
+| Gemini Helium | `gemini-helium` | Low / Medium / High / Extra (`xhigh`) |
+| Gemini 4 Hydrogen | `gemini-4-hydrogen` | Low / Medium / High / XHigh |
+| Gemini 4 Neon | `gemini-4-neon` | Low / Medium / High / XHigh |
+| Gemini 4 Carbon | `gemini-4-carbon` | Low / Medium / High |
+| Claude Opus 5.5 | `claude-opus-5-5` | Low / Medium / High / Max |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` | Low / Medium / High / Max |
 
-模型目录完全对齐 ACP `session/new` 与上游 `fetchAvailableModels` 返回的真实模型列表（`Gemini 4 Hydrogen`、`Gemini 4 Neon`、`Gemini 4 Carbon`、`Claude Opus 5.5`、`Claude Sonnet 5.5` 等）；可通过供应商级与账号级的 `visibleModels` 在设置页按需勾选裁剪。
+Helium 使用[共享 Gemini 额度](https://antigravity.google/docs/plans.md)，不占 Argon 独立额度。旧模型的速度阈值不套用到 Helium。
+
+## 上下文窗口
+
+- **agy ≥ 1.5.32**：[官方 ACP 已支持压缩阈值](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.32)。插件默认以 512,000 为目标，通过 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 传给 ACP 子进程，不修改系统环境或 CLI 文件。已有环境变量可用 token 数、K/M 或百分比指定；账号设置只能收窄全局预算。
+- **上限**：可选 256K、512K、750K，保留 900K 旧设置。依据[上游实测](https://github.com/google-antigravity/antigravity-cli/issues/2028#issuecomment-7839978128)，官方路径暂以 786,432 为保守上限；这不是所有模型都能达到的保证。[Antigravity 版 Helium](https://antigravity.google/docs/models.md) 按最高 512K 声明。更小的模型目录值和可调度账号上限仍优先。
+- **旧版 CLI**：验证成功后按最多 1,048,576 声明；未验证时保守使用 256,000。设置页点「刷新」可重新检测。新版的压缩阈值不代表单条消息大小也改变了。
+- **看哪里**：设置页是全局策略，输入框模型菜单是当前模型的声明窗口。`900K → 786K` 表示已保存 900K，实际按较小值声明。运行中的工具不会因调窗口而中断，待账号空闲后新请求使用新配置。用量弹层以最近一次请求为准，发送下一条消息后更新；DSH 压缩还会预留空间，可能早于 CLI 触发。
 
 ## 配置
 
@@ -162,10 +172,10 @@ pnpm dsh plugin --profile web add ./plugins/dsh-llm-antigravity-acp
 | `command` | 空 | `agy` 绝对路径；空则在 macOS / Linux 查找 `~/.local/bin/agy` 与 `PATH`，在 Windows 查找 `%LOCALAPPDATA%\agy\bin\agy.exe`、`~/.local/bin/agy.exe` 与 `PATH` |
 | `home` | 空 | 隔离目录；空则 `$DSH_HOME/cache/antigravity-acp`。账号池也建在它下面 |
 | `accounts` | `[]` | 账号列表，本机账号是其中 `system: true` 的条目。每条包含 `id`（限 `A-Z a-z 0-9 . _ -`，空则由插件分配并写回）、`displayName`（备注）、`home`（空则用 `<home>/accounts/<id>`）、`enabled`、`env`（可为该账号绑定独立代理等环境变量）、`visibleModels`（该账号可服务的模型，空则跟随供应商级）、`contextWindow`（该账号的窗口收窄值，`0` 跟随全局）、`priority` 与 `weight`（调度优先级与权重） |
-| `contextWindow` | `0` | 全局默认窗口：`0` 按模型选择，Gemini/Claude 解锁后 1,048,576、否则 256,000（可在设置页与输入框模型菜单即时修改）。账号的 `contextWindow` 在此基础上收窄，实际取两者较小值 |
+| `contextWindow` | `0` | `0` 为自动，非零为请求值。全局、模型和账号限制见上方「上下文窗口」。 |
 | `configVersion` | `0` | 配置结构版本，启动迁移后由插件写入当前值 |
 | `defaultEffort` | `high` | 请求未带档位时的配置兜底，不在设置页展示 |
-| `autoPatch` | `true` | 启动前用本机 `agy-patch.py` 检查上下文解锁，未解锁时应用 |
+| `autoPatch` | `true` | 仅旧版 CLI 使用，agy 1.5.32 起跳过脚本 |
 | `patchScript` | 空 | 解锁脚本；空则 `~/.gemini/antigravity/tools/agy-patch.py` |
 | `maxLiveSessions` | `16` | 同时保留的 ACP 会话上限 |
 | `idleSessionTtlMs` | `1800000` | 空闲会话回收时间 |
@@ -186,7 +196,7 @@ pnpm dsh plugin --profile web add ./plugins/dsh-llm-antigravity-acp
 ## 限制
 
 - Claude 依赖 ACP 客户端白名单。插件使用 `jetbrains.dsh` 标识换取第三方模型目录；若上游收紧该白名单，模型列表会退回 Gemini。
-- Gemini 4 Carbon 目前仅 Google AI Ultra 套餐可用；Pro/Free 账号上报 `gemini-4-carbon-disabled`，会归入该账号的 `disabledModels` 并显示「未开通」。
+- 模型能否使用取决于实际账号；例如上游返回 `gemini-4-carbon-disabled` 时，该账号会显示「未开通」。
 - Claude 的额度、速率限制和可用性随 Antigravity 套餐变化，插件不额外做路由或降级。
 - Claude Sonnet 5.5 与 GPT-OSS 120B 仍可被已保存的会话选中并正常运行，但不会出现在模型选择器里。
 - ACP 无采样参数通道，`temperature`、`stop`、`maxTokens` 不生效。

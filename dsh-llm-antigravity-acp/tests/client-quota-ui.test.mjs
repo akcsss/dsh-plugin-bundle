@@ -811,6 +811,8 @@ function recordingService(windowValue = 0, decodeValue = 3, degradeValue = 'trun
       state: 'ready',
       version: '1.5.1',
       contextWindow: 1_048_576,
+      contextSource: 'unlocked',
+      contextWindows: { 'gemini-4-argon': windowValue || 1_048_576 },
       configuredContextWindow: windowValue,
       defaultEffort: 'high',
       longDecodeContinuations: decodeValue,
@@ -921,10 +923,10 @@ test('SettingsCard renders live settings as value rows that apply the chosen opt
   rows[1].props.onClick()
   await flush()
   const options = findAll(view.tree, (node) => node.tag === 'button' && node.props['aria-checked'] !== undefined)
-  assert.deepEqual(options.map(textOf), ['自动 (1M)', '900K', '512K', '256K'])
+  assert.deepEqual(options.map(textOf), ['自动 (1M)', '900K', '750K', '512K', '256K'])
   assert.equal(options[0].props['aria-checked'], true)
 
-  options[2].props.onClick()
+  options[3].props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }])
   assert.match(textOf(findAll(view.tree, (node) => node.props && node.props['aria-expanded'] !== undefined)[1]), /上下文窗口512K/)
@@ -951,10 +953,47 @@ test('DSH 0.3 exposes Context in the shared model options list', async () => {
   rows[0].props.onClick()
   await flush()
   const choices = findAll(view.tree, node => node.tag === 'button' && node.props.role === 'menuitemradio')
-  choices[2].props.onClick()
+  choices.find(option => textOf(option) === '512K').props.onClick()
   await flush()
   assert.deepEqual(JSON.parse(JSON.stringify(patches)), [{ contextWindow: 512000 }])
   view.unmount()
+})
+
+test('#23: settings and composer distinguish the official window, model caps, and a failed check', async () => {
+  let status = {
+    state: 'ready', version: '1.5.32', configuredContextWindow: 0, contextWindow: 512000,
+    contextSource: 'official', contextWindows: { 'gemini-4-carbon': 512000, 'gemini-helium': 256000 },
+  }
+  const { registered, mount, store } = loadClientPlugin({ remoteService: {
+    status: async () => status,
+    configure: async patch => {
+      status = { ...status, configuredContextWindow: patch.contextWindow, contextWindow: 786432,
+        contextWindows: { 'gemini-4-carbon': 786432, 'gemini-helium': 256000 } }
+      return status
+    },
+  } })
+  const select = model => store.setCurrent({ provider: 'antigravity', model })
+  select('gemini-4-carbon')
+  const card = registered.get('settings.section'), menu = registered.get('conversation.input.model.parameters')
+  const settings = mount(card.Component, card.meta.inject())
+  const view = mount(menu.Component, { ...menu.meta.inject('window'), locked: false })
+  await flush()
+  assert.match(textOf(settings.tree), /官方 ACP/)
+  assert.match(textOf(settings.tree), /上下文窗口自动 \(512K\)/)
+  assert.match(textOf(view.tree), /上下文自动 \(512K\)/)
+  select('gemini-helium'); await flush()
+  assert.match(textOf(view.tree), /自动 \(256K\).*账号限制/)
+  findOne(view.tree, n => n.props.role === 'menuitem').props.onClick(); await flush()
+  findOne(view.tree, n => n.props.role === 'menuitemradio' && textOf(n) === '900K').props.onClick(); await flush()
+  assert.match(textOf(view.tree), /900K → 256K/)
+  select('gemini-4-carbon'); await flush()
+  assert.match(textOf(view.tree), /900K → 786K.*压缩策略/)
+  status = { configuredContextWindow: 0, contextSource: 'unknown', contextWindow: 256000,
+    contextWindows: { 'gemini-helium': 256000 }, unlock: { status: 'unknown', detail: 'sensitive local path' } }
+  select('gemini-helium'); await flush()
+  assert.match(textOf(view.tree), /自动 \(256K\).*刷新/)
+  assert.doesNotMatch(textOf(view.tree), /1M|sensitive/)
+  settings.unmount(); view.unmount()
 })
 
 test('composer parameter rows expose only Context for Antigravity', async () => {
@@ -974,7 +1013,7 @@ test('composer parameter rows expose only Context for Antigravity', async () => 
   rows[0].props.onClick()
   await flush()
   const options = findAll(view.tree, (node) => node.props.role === 'menuitemradio')
-  assert.deepEqual(options.map(textOf), ['自动 (1M)', '900K', '512K', '256K'])
+  assert.deepEqual(options.map(textOf), ['自动 (1M)', '900K', '750K', '512K', '256K'])
   assert.equal(options[0].props['aria-checked'], true)
   options[1].props.onClick()
   await flush()
@@ -1014,7 +1053,7 @@ test('ModelParameterRows toggles Context expansion and collapses when locked', a
   assert.deepEqual(menuRows().map(textOf), ['上下文自动 (1M)'])
   menuRows()[0].props.onClick()
   await flush()
-  assert.equal(radios().length, 4)
+  assert.equal(radios().length, 5)
   assert.equal(menuRows()[0].props['aria-expanded'], true)
 
   menuRows()[0].props.onClick()
@@ -1024,7 +1063,7 @@ test('ModelParameterRows toggles Context expansion and collapses when locked', a
 
   menuRows()[0].props.onClick()
   await flush()
-  assert.equal(radios().length, 4)
+  assert.equal(radios().length, 5)
   view.rerender({ ...slot.meta.inject('session-toggle'), ...owner, locked: true })
   await flush()
   assert.equal(radios().length, 0)
@@ -1047,7 +1086,7 @@ test('ModelParameterRows collapses on outside pointerdown and on the first Escap
   // A pointerdown outside the list closes the expanded panel.
   menuRows()[0].props.onClick()
   await flush()
-  assert.equal(radios().length, 4)
+  assert.equal(radios().length, 5)
   document.dispatch('pointerdown', { target: {} })
   assert.equal(radios().length, 0)
   assert.equal(menuRows()[0].props['aria-expanded'], false)
@@ -1056,7 +1095,7 @@ test('ModelParameterRows collapses on outside pointerdown and on the first Escap
   // enclosing model menu stays open (it closes only on a second Escape).
   menuRows()[0].props.onClick()
   await flush()
-  assert.equal(radios().length, 4)
+  assert.equal(radios().length, 5)
   let prevented = 0
   let stopped = 0
   view.tree.props.onKeyDown({
@@ -1085,7 +1124,7 @@ test('ModelParameterRows collapses on outside pointerdown and on the first Escap
   // stayed on the outer ModelSelect trigger button.
   menuRows()[0].props.onClick()
   await flush()
-  assert.equal(radios().length, 4)
+  assert.equal(radios().length, 5)
   document.dispatch('keydown', {
     key: 'Escape',
     preventDefault() { prevented += 1 },
@@ -1126,12 +1165,12 @@ test('SettingsCard keeps its choice rows mutually exclusive', async () => {
   assert.equal(expandedRows()[1].props['aria-expanded'], true)
   assert.deepEqual(choices().map(textOf), ['开启', '关闭'])
 
-  // Click "上下文窗口" -> the cloak panel folds away, all 4 window choices show.
+  // Click "上下文窗口" -> the cloak panel folds away, all 5 window choices show.
   expandedRows()[2].props.onClick()
   await flush()
   assert.equal(expandedRows()[1].props['aria-expanded'], false)
   assert.equal(expandedRows()[2].props['aria-expanded'], true)
-  assert.equal(choices().length, 4)
+  assert.equal(choices().length, 5)
 
   // Click "超长续写" -> the window panel folds away, only the 3 decodes show.
   expandedRows()[3].props.onClick()

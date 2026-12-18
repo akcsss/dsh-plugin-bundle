@@ -49,11 +49,13 @@ export class AntigravityAdapter extends LlmAdapter {
             inputModalities: this.imageInput() ? ['text', 'image'] : ['text'],
         })));
     }
-    resolveModel(provider, model) {
+    async resolveModel(provider, model) {
+        // The host snapshots the capacity before stream() starts, including on a cold boot.
+        await this.runtime.prepareContext();
         const entry = this.runtime.catalog.find(model);
         const efforts = this.runtime.catalog.effortsFor(model);
         const defaultEffort = efforts.length > 0 ? nearestEffort(this.runtime.defaultEffort(), efforts) : undefined;
-        return Promise.resolve({
+        return {
             provider,
             id: model,
             name: this.runtime.modelDisplayName?.(model, entry?.name ?? model) ?? entry?.name ?? model,
@@ -69,7 +71,7 @@ export class AntigravityAdapter extends LlmAdapter {
             } : {},
             systemPromptUpdate: 'in-history',
             toolUpdate: 'in-history',
-        });
+        };
     }
     stream(options) {
         return this.runtime.stream(options);

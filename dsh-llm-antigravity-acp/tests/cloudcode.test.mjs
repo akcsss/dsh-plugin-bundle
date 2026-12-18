@@ -662,6 +662,22 @@ test('2026-12-02 Cloud Code lineup handles Hydrogen/Neon xhigh, tiered/sonar fil
   assert.equal(ultraGroups.groups[0].name, 'Gemini 4 Hydrogen / Neon')
 })
 
+test('Gemini Helium is a four-effort family in the shared Gemini pool, not a tier or Argon', () => {
+  const efforts = ['low', 'medium', 'high', 'xhigh']
+  const models = Object.fromEntries(efforts.map(e => [`gemini-helium-${e}`, { maxTokens: 1048576 }]))
+  const result = deriveAccountModels({ models }, [], 'ULTRA')
+  assert.deepEqual(result.models, [{ id: 'gemini-helium', name: 'Gemini Helium' }])
+  assert.deepEqual(result.effortsByModel['gemini-helium'], efforts)
+  const summary = [{ displayName: 'Gemini Models', buckets: [{ id: 'gemini-weekly', name: 'weekly', remainingFraction: 0.5 }] }]
+  const { groups } = normalizeCloudCodeQuotaGroups(summary, result.models, result.rawModels, 'PRO', false)
+  assert.equal(groups[0].name, 'Gemini Helium')
+  assert.equal(groups[0].kind, 'gemini')
+  assert.equal(groupForModel(groups, 'gemini-helium').kind, 'gemini')
+  assert.equal(slotDisablesModel({ disabledModels: ['gemini-helium'] }, 'gemini-helium-xhigh'), true)
+  assert.equal(slotDisablesModel({ disabledModels: ['gemini-helium-xhigh'] }, 'gemini-helium-high'), false)
+  assert.equal(slotDisablesModel({ disabledModels: ['gemini-4-hydrogen'] }, 'gemini-helium'), false)
+})
+
 test('parseUsage surfaces agy error responses and handles empty Go null slices on SUCCESS', () => {
   assert.throws(
     () => parseUsage(JSON.stringify({ status: 'ERROR', response: 'Eligibility check failed: region unsupported' })),

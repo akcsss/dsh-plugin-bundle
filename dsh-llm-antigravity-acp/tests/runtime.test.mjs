@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_AFTER_MS, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../lib/runtime.js'
 import { AntigravityAdapter } from '../lib/adapter.js'
+import { COMPACT_ENV, ContextProbe, compactTokens, officialWindow, supportsAcpCompact } from '../lib/context-window.js'
 import { Config } from '../lib/config.js'
 import { ModelCatalog } from '../lib/catalog.js'
 import { classifyAgentNotice, toTokenUsage } from '../lib/conversation.js'
@@ -44,7 +45,8 @@ function makeRuntime(extra = {}) {
   }
   const runtime = new AntigravityRuntime({
     config,
-    spawnAcp: (argv, cwd) => {
+    spawnAcp: (argv, cwd, env) => {
+      extra.onSpawnEnv?.(env)
       const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], { cwd, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_INIT: initLog, FAKE_AGY_MCP: mcpLog, ...extra.env }, stdio: ['pipe', 'pipe', 'pipe'] })
       let stderr = ''
       child.stderr.on('data', d => { stderr += d })
@@ -103,8 +105,18 @@ test('single turn streams reasoning, text, exact usage, and the selected model a
   assert.doesNotMatch(prompts()[0].system, /DeepSeek Harness/)
 })
 
+async function verifiedRuntime(config, onModelsChanged = () => {}) {
+  const fixture = makeRuntime({ config: { ...config, patchScript: fake }, host: {
+    onModelsChanged,
+    runCommand: async argv => ({ code: 0, stderr: '', stdout: argv.includes('--version') ? '1.5.21'
+      : argv.includes('--dry-run') ? 'all gates already unlocked' : '{}' }),
+  } })
+  await fixture.runtime.ensureReady()
+  return fixture
+}
+
 test('resolveModel declares the context window, three efforts, and in-history system updates', async () => {
-  const { adapter } = makeRuntime({ config: { contextWindow: 1_048_576, defaultEffort: 'medium' } })
+  const { adapter } = await verifiedRuntime({ contextWindow: 1_048_576, defaultEffort: 'medium' })
   const info = await adapter.resolveModel('antigravity', 'gemini-4-argon')
   assert.equal(info.context.contextWindow, 1_048_576)
   assert.equal(info.defaultMaxTokens, undefined)
@@ -112,7 +124,7 @@ test('resolveModel declares the context window, three efforts, and in-history sy
   assert.equal(info.reasoning.defaultEffort, 'medium')
   assert.equal(info.systemPromptUpdate, 'in-history')
   const listed = await adapter.listModels('antigravity')
-  assert.deepEqual(listed.map(m => m.id), ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  assert.deepEqual(listed.map(m => m.id), ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
 })
 
 test('a tool call parks, ends the step, and resumes the same ACP turn with the DSH result', async () => {
@@ -543,7 +555,8 @@ test('locked replay drops the oldest history, closes the block, and keeps the la
 
 test('live configure updates context window, default effort, and long-decode continuations immediately', async () => {
   let notified = 0
-  const { adapter, runtime } = makeRuntime({ host: { onModelsChanged: () => { notified++ } } })
+  const { adapter, runtime } = await verifiedRuntime({}, () => { notified++ })
+  notified = 0
   const updated = runtime.configure({ contextWindow: 900_000, defaultEffort: 'low', longDecodeContinuations: 8 })
   assert.equal(updated.contextWindow, 900_000)
   assert.equal(updated.configuredContextWindow, 900_000)
@@ -575,7 +588,10 @@ test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {
 test('every endpoint-advertised family including Sonnet and GPT-OSS appears in the picker and resolves cleanly', async () => {
   const { adapter } = makeRuntime()
   const listed = (await adapter.listModels('antigravity')).map(m => m.id)
-  assert.deepEqual(listed, ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  assert.deepEqual(listed, ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5', 'claude-sonnet-5-5'])
+  const helium = await adapter.resolveModel('antigravity', 'gemini-helium')
+  assert.equal(helium.name, 'Gemini Helium')
+  assert.deepEqual(helium.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
   const hydrogen = await adapter.resolveModel('antigravity', 'gemini-4-hydrogen')
   assert.deepEqual(hydrogen.reasoning.efforts.map(e => e.id), ['low', 'medium', 'high', 'xhigh'])
   assert.equal(hydrogen.context.contextWindow, 256_000)
@@ -1496,16 +1512,17 @@ test('live configure keeps the machine account row and its system flag', () => {
   assert.deepEqual(removed.accounts.map(row => row.id), ['work'])
 })
 
-test('the context window is a global default narrowed by every account that can serve the model', () => {
-  const { runtime } = makeRuntime({ config: { contextWindow: 900_000 } })
-  const windows = () => runtime.contextWindowFor('gpt-oss-120b-medium')
+test('the context window is a global default narrowed by every account that can serve the model', async () => {
+  const { runtime } = await verifiedRuntime({ contextWindow: 900_000 })
+  const windows = () => runtime.contextWindowFor('gemini-4-carbon')
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131_072, 'even explicit overrides respect smaller model ceilings')
   assert.equal(windows(), 900_000, 'the global default applies while every account follows it')
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 512_000 })] })
   assert.equal(windows(), 512_000)
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 1_048_576 })] })
   assert.equal(windows(), 900_000, 'an account can narrow the global window, never widen it')
   runtime.configure({ contextWindow: 0, accounts: [runtimeAccount('default', { system: true })] })
-  assert.equal(windows(), 131_072, 'with no global override GPT-OSS keeps its own window')
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131_072, 'with no global override GPT-OSS keeps its own window')
   runtime.configure({ accounts: [runtimeAccount('default', { system: true, contextWindow: 100_000 })] })
   assert.equal(windows(), 100_000)
   runtime.configure({
@@ -1513,6 +1530,7 @@ test('the context window is a global default narrowed by every account that can 
     accounts: [runtimeAccount('default', { system: true, contextWindow: 512_000, visibleModels: ['claude-opus-5-5'] })],
   })
   assert.equal(runtime.servesModel('default', 'gpt-oss-120b-medium'), false, 'an account visibleModels list still narrows on its own')
+  assert.equal(runtime.servesModel('default', 'gemini-4-carbon'), false)
   assert.equal(windows(), 900_000, 'an account that cannot serve the model never narrows its window')
 })
 
@@ -1522,7 +1540,9 @@ test('configured contextWindow > 256K caps at 256K when preflight reports unknow
     config: { contextWindow: 900_000 },
     host: { log: { info: () => undefined, warn: msg => { lockedWarnings.push(msg) } } },
   })
-  assert.equal(lockedRuntime.runtime.contextWindow(), 900_000, 'before preflight, configured window stays visible')
+  assert.equal(lockedRuntime.runtime.status().configuredContextWindow, 900_000)
+  assert.equal(lockedRuntime.runtime.status().contextSource, 'pending')
+  assert.equal(lockedRuntime.runtime.contextWindow(), 256_000, 'never advertise unverified capacity even during cold start')
   await collect(lockedRuntime.adapter.stream({
     provider: 'antigravity',
     model: 'gemini-4-argon',
@@ -1557,6 +1577,117 @@ test('configured contextWindow > 256K caps at 256K when preflight reports unknow
   assert.equal(unlockedRuntime.runtime.status().unlock?.status, 'unlocked')
   assert.equal(unlockedRuntime.runtime.contextWindow(), 900_000, 'verified unlock preserves configured 900K')
   assert.equal(unlockedRuntime.runtime.contextWindowFor('gemini-4-argon'), 900_000)
+})
+
+test('official context starts at ACP 1.5.32 and validates decimal K/M and relative overrides', () => {
+  for (const v of ['1.5.31', '1.4.99', 'unknown', 'not 1.6.0']) assert.equal(supportsAcpCompact(v), false)
+  for (const v of ['1.5.32', 'Antigravity CLI v1.5.33', 'agy 1.6.0', '1.10.0', '2.0.0']) assert.ok(supportsAcpCompact(v))
+  assert.equal(officialWindow(0), 512000)
+  assert.equal(officialWindow(900000), 786432)
+  assert.equal(officialWindow(0, '950K'), 786432)
+  assert.equal(officialWindow(0, '0.5M'), 500000)
+  assert.equal(officialWindow(750000, '350000'), 350000)
+  assert.equal(officialWindow(0, '40K'), 40000)
+  assert.equal(officialWindow(750000, '50%', 400000), 200000)
+  for (const v of ['1.2.3', '-1', '101%', '', '0', '1e6', 'foo']) assert.equal(compactTokens(v), undefined)
+})
+
+test('preflight shares probes, rechecks CLI and script replacement, and refreshes a cached result', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-context-'))
+  const command = join(home, 'cli'), patchScript = join(home, 'check')
+  writeFileSync(command, 'old')
+  let version = '1.5.21', reads = 0, checks = 0
+  const probe = new ContextProbe({ command, patchScript, autoPatch: false }, async argv => {
+    if (argv.includes('--version')) { reads++; return { code: 0, stdout: version, stderr: '' } }
+    assert.ok(argv.includes('--dry-run'))
+    checks++
+    return { code: 0, stdout: 'all gates already unlocked', stderr: '' }
+  })
+  const [, first, second] = await Promise.all([probe.inspect('metadata'), probe.inspect('start'), probe.inspect('start')])
+  assert.equal(first.unlock.status, 'unknown')
+  assert.equal(first, second)
+  assert.equal(reads, 1)
+  writeFileSync(patchScript, 'stub')
+  assert.equal((await probe.inspect('start')).unlock.status, 'unlocked')
+  version = '1.5.32'
+  writeFileSync(command, 'replacement')
+  assert.equal((await probe.inspect('metadata')).unlock.status, 'official')
+  version = '1.6.0'
+  assert.equal((await probe.inspect('refresh')).version, version)
+  assert.equal(checks, 1, 'official path never runs a legacy script')
+})
+
+test('#23: Carbon on agy 1.5.32 uses the official window on the first request, including across live changes', async () => {
+  const launches = [], commands = []
+  const { adapter, runtime, prompts } = makeRuntime({
+    config: { autoPatch: true, patchScript: fake },
+    env: { FAKE_AGY_EXTRA_MODELS: 'gemini-4-carbon,gemini-helium', FAKE_AGY_EFFORTS: 'low,medium,high,xhigh' },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+    host: { runCommand: async argv => {
+      commands.push(argv)
+      return { code: 0, stdout: argv.includes('--version') ? '1.5.32' : '{}', stderr: '' }
+    } },
+  })
+  const carbon = 'gemini-4-carbon'
+  const info = await adapter.resolveModel('antigravity', carbon)
+  assert.equal(info.context.contextWindow, 512000)
+  assert.equal(launches.length, 0)
+  assert.equal(runtime.status().contextSource, 'official')
+  assert.equal(runtime.status().contextWindows[carbon], 512000)
+  const request = { provider: 'antigravity', model: carbon, sessionId: 'window', messages: [sys, user('u', 'hello')] }
+  await collect(adapter.stream(request))
+  assert.deepEqual(launches, ['512000'])
+  const windows = runtime.configure({ contextWindow: 750000 }).contextWindows
+  assert.equal(windows[carbon], 750000)
+  assert.equal(windows['gemini-helium'], 512000)
+  await collect(adapter.stream({ ...request, sessionId: 'helium', model: 'gemini-helium', reasoningEffort: 'xhigh' }))
+  assert.deepEqual(launches, ['512000', '750000'])
+  assert.equal(prompts().at(-1).model, 'gemini-helium')
+  assert.match(prompts().at(-1).level, /xhigh/)
+  assert.equal(runtime.configure({ contextWindow: 900000 }).contextWindows[carbon], 786432)
+  assert.equal(runtime.status().configuredContextWindow, 900000)
+  assert.equal(runtime.contextWindowFor('gpt-oss-120b-medium'), 131072)
+  assert.ok(!commands.some(argv => argv.includes('--dry-run') || argv.includes('--in-place')))
+  assert.equal(commands.filter(argv => argv.includes('--version')).length, 1)
+})
+
+test('changing a window while a tool is parked never drops its result or inflates the live window', async () => {
+  const launches = []
+  const { runtime, adapter } = makeRuntime({
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'context-parked', tools: [bash] }
+  const messages = [sys, user('u1', 'CALL bash {"command":"ls"}')]
+  const start = await collect(adapter.stream({ ...base, messages }))
+  const [call] = callsOf(start)
+  assert.equal(runtime.configure({ contextWindow: 750000 }).contextWindows[base.model], 512000)
+  messages.push(assistantFrom('a1', start), tool('t1', call.id, 'done'))
+  const resumed = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(textOf(resumed), 'RESULT(bash)=done')
+  assert.deepEqual(launches, ['512000'])
+  messages.push(assistantFrom('a2', resumed), user('u2', 'continue'))
+  const next = await collect(adapter.stream({ ...base, messages }))
+  assert.equal(finishOf(next).reason.kind, 'stop')
+  assert.deepEqual(launches, ['512000', '750000'])
+})
+
+test('model inventory, account cap and precise environment override can all narrow 1.6.0', async () => {
+  const launches = []
+  const { runtime, adapter } = makeRuntime({
+    config: { accounts: [runtimeAccount('default', { system: true, contextWindow: 400000, env: { [COMPACT_ENV]: '350K' } })] },
+    host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    onSpawnEnv: env => launches.push(env[COMPACT_ENV]),
+  })
+  const model = 'gemini-helium'
+  assert.equal((await adapter.resolveModel('antigravity', model)).context.contextWindow, 350000)
+  await runtime.ensureReady()
+  assert.deepEqual(launches, ['350000'])
+  assert.equal(runtime.status().contextWindows[model], 350000)
+  runtime.configure({ contextWindow: 750000 })
+  runtime.catalog.mergeAccountInventories([[{ id: model, name: 'Gemini Helium' }]], {}, { [model]: 250000 })
+  assert.equal(runtime.status().contextWindows[model], 250000)
+  assert.equal((await adapter.resolveModel('antigravity', model)).context.contextWindow, 250000)
 })
 
 test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping IDE shims and WindowsApps stubs', async () => {

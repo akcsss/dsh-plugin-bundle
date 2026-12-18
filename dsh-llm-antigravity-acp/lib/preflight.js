@@ -21,7 +21,7 @@ export const MIN_AGY_VERSION = [1, 4, 12];
 export const DEFAULT_SEEDED_MODEL = 'Gemini 4 Hydrogen (High)';
 /** Default context-window label aligned with `~/.gemini/antigravity-cli/settings.json`. */
 export const DEFAULT_SEEDED_CONTEXT_WINDOW = '512K';
-/** Context window the official binary enforces without the unlock. */
+/** Conservative fallback for legacy or unrecognized CLIs, not a model capacity. */
 export const LOCKED_CONTEXT_WINDOW = 256_000;
 /** Physical context window of the Gemini 4, Gemini 3.8, and Claude 5.5 families. */
 export const UNLOCKED_CONTEXT_WINDOW = 1_048_576;
