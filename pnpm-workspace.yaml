@@ -1,0 +1,6 @@
+packages:
+  - dsh-llm-antigravity-acp
+  - dsh-llm-devin-acp
+  - dsh-llm-dumate
+  - dsh-mistral-pool
+  - dsh-tokenscope

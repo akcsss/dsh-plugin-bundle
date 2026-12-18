@@ -1,0 +1,102 @@
+name: Plugin distribution
+
+on:
+  push:
+    branches: [main]
+    tags: ['bundle-v*']
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Validate packages, sync the Git index, or check community listings
+        type: choice
+        options: [validate, sync-index, listings]
+        default: validate
+  schedule:
+    - cron: '23 1 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  listings:
+    if: github.event_name == 'schedule' || inputs.task == 'listings'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 24
+      - run: node scripts/market-status.mjs
+
+  validate:
+    if: github.event_name != 'schedule' && inputs.task != 'listings' && inputs.task != 'sync-index'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 24
+      - run: node scripts/generate-index.mjs --check
+      - run: node --test dsh-tokenscope/tests/*.test.mjs
+      - run: node scripts/distribute.mjs release "$RUNNER_TEMP/release"
+      - run: node scripts/distribute.mjs npm "$RUNNER_TEMP/scoped"
+
+  sync-index:
+    if: github.repository == 'lili-luo/dsh-plugin-bundle' && github.ref == 'refs/heads/main' && inputs.task == 'sync-index'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 24
+      - run: node scripts/generate-index.mjs && node scripts/generate-index.mjs --check
+      - name: Commit only the new index, without overwriting concurrent changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- index.json; then exit 0; fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/index.json" \
+            -f branch=main -f message='chore(market): sync published plugin versions' \
+            -f sha="$(git rev-parse HEAD:index.json)" -f content="$(base64 -w0 index.json)" --silent
+
+  release:
+    needs: validate
+    if: github.repository == 'lili-luo/dsh-plugin-bundle' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/bundle-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 24
+      - run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          node scripts/distribute.mjs release "$RUNNER_TEMP/assets"
+          cd "$RUNNER_TEMP/assets"
+          sha256sum -c SHA256SUMS
+      - name: Publish independent bundles for this release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "DSH plugins · $GITHUB_REF_NAME" --notes-file market/RELEASE.md \
+            "$RUNNER_TEMP/assets/"*.tgz "$RUNNER_TEMP/assets/manifest.json" "$RUNNER_TEMP/assets/SHA256SUMS"

@@ -203,8 +203,10 @@ function loadExistingVersionsByPlugin() {
 
 function buildPluginEntry(dir, priorVersions) {
   const pkg = JSON.parse(readFileSync(join(root, dir, 'package.json'), 'utf8'))
-  const commit = git('log', '-1', '--format=%H', '--', dir)
-  const timestamp = Number(git('log', '-1', '--format=%ct', '--', dir))
+  // Storefront-only screenshots are not shipped. Adding a gallery must not
+  // move the pinned source of a package people have already installed.
+  const commit = git('log', '-1', '--format=%H', '--', dir, `:(exclude)${dir}/screenshots.json`)
+  const timestamp = Number(git('show', '-s', '--format=%ct', commit))
   if (!/^[0-9a-f]{40}$/.test(commit)) {
     throw new Error(`Could not resolve 40-char commit SHA for ${dir}: ${JSON.stringify(commit)}`)
   }
