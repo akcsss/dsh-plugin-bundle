@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-devin-acp",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DeepSeek Harness primary model provider for Devin. Native mode drives `devin acp`. Proxy mode calls GetChatMessage with the account key so DSH runs every tool. Account pool, browser sign-in, API keys, and failover are shared.",
   "keywords": [
     "dsh",

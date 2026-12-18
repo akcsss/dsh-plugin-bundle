@@ -4,6 +4,8 @@
 
 ## 使用前请先看
 
+**宿主依赖 / Host requirements**：`llm`、`subprocess`。0.4.4 起只在宿主入口的 `inject` 命名导出声明这两个必需服务；补丁负责挂载原有入口。需要本地 `agy` 和账号，可能读取该账号凭据查询额度，并启动 CLI。The provider launches the signed-in CLI and can read local credentials to load plan and quota information. Native mode delegates tool execution to the CLI; the optional bridge uses DSH tools and can rewrite prompt text.
+
 从 0.4.3 起，发行包不再内置第三方 OAuth 客户端密钥。可选的 Cloud Code 查询遇到凭据过期时，插件只在已登录账号的环境中请求本机 `agy -p /usage` 刷新，并重新读取该账号凭据。若 CLI 不可用或未刷新，请在官方 CLI 重新登录。此变更不要求迁移 DSH 配置。
 
 本仓库和 LINUX DO 上的介绍帖已经公开。在 DSH 执行（`bridge`）模式下默认开启「提示词混淆」（可在设置页关闭）；切换为 Antigravity 执行（`native`）模式时自动关闭混淆并隐藏该开关。封号也已经出现。

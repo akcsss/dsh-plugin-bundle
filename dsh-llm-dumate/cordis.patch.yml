@@ -1,4 +1,4 @@
+# Required host service: llm (named inject export in lib/index.js).
 - insert:
     - id: llm-dumate
       name: dsh-llm-dumate
-      inject: [llm]

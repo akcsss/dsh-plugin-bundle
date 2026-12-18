@@ -4,6 +4,8 @@
 
 ## 集成形态
 
+**宿主依赖 / Host requirements**：`llm`、`subprocess`。0.3.2 起只在宿主入口的 `inject` 命名导出声明必需服务；补丁负责挂载原有入口。The provider can start the local Devin CLI, store and use account credentials, and send prompts to Devin. Native mode runs tools through Devin; proxy mode uses DSH tools.
+
 本插件是 **native 引擎集成**，与 Cognition 官方的 Devin Desktop / Zed / JetBrains 集成形态一致：
 
 | 环节 | 做法 |

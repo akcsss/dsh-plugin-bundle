@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-dumate",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "把本机已登录的百度搭子（DuMate）接入 DeepSeek Harness：支持可视化设置面板、浏览器一键登录与只读桌面端登录态，用账号自身的网关额度做一级模型 provider。",
   "keywords": [
     "dsh",

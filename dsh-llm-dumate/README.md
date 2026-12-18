@@ -6,6 +6,8 @@
 
 ## 面板功能
 
+**宿主依赖 / Host requirements**：`llm`。0.2.2 起只在宿主入口的 `inject` 命名导出声明必需服务；补丁负责挂载原有入口。The provider uses a Baidu session, can launch a browser for sign-in and stores imported sessions locally. Chat and optional tasks can spend account points.
+
 - **账号与连接**：实时展示登录状态、账号昵称、凭证来源（浏览器 0600 本地会话 / 桌面端只读 / 手动 Cookie / 环境变量）、网关令牌有效期与账号积分总览；支持**浏览器一键登录**（带实时进度条与取消）、**粘贴 Cookie 实时校验并本地 0600 保存**，以及**退出登录**。
 - **每日签到**：展示今日签到状态与累计天数，支持**立即签到**与**启动自动签到**开关。
 - **成长计划与抽奖**：读取百度搭子「搭子充能计划」任务清单与剩余抽奖次数；支持**一键做任务**（自动完成网页支持的 `QUERY_INPUT` / `USE_SKILL` 任务，使用 `qwen3.5-35b-a3b` 超低耗仅约 `0.01` 积分完成匹配消息）与**手动抽奖**，并自动回读最新奖励与积分余额；需客户端/手动的任务单独折叠展示。
