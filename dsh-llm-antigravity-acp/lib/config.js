@@ -32,8 +32,7 @@ export const DEGRADE_ACTIONS = ['observe', 'truncation', 'legacy'];
 export const ENGINE_MODES = ['bridge', 'native'];
 /**
  * How plan quota and account metadata are queried:
- * - `cli`: run `agy -p /usage --output-format json` only, without reading or
- *   replaying OAuth tokens outside the official CLI.
+ * - `cli`: ask the official CLI for usage (`agy usage --json` since 1.5.22).
  * - `cloudcode`: read stored OAuth tokens directly against Cloud Code PA
  *   (`loadCodeAssist`, `retrieveUserQuotaSummary`, `fetchAvailableModels`).
  */

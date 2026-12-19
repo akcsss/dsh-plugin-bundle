@@ -2,13 +2,13 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
-**0.4.6**：原生模式支持中途插话、内置工具分步显示和后台等待时先发出阶段性回复。包含 0.4.5 的 Gemini Helium 四档推理和[上下文窗口修复](#上下文窗口)；agy 1.5.32 及以上直接使用官方 ACP 压缩配置，无需安装额外脚本。
+**0.4.7**：修复 [Windows 本机额度误报未登录](https://github.com/lili-luo/dsh-plugin-bundle/issues/26) 和 [Android/Termux 新建会话失败](https://github.com/lili-luo/dsh-plugin-bundle/issues/27)，兼容 `agy` 统一登录。Windows 用户无需导出凭据；Android 请使用 `agy` 1.5.26 或更高版本。
 
 ## 使用前请先看
 
 **宿主依赖 / Host requirements**：`llm`、`subprocess`。0.4.4 起只在宿主入口的 `inject` 命名导出声明这两个必需服务；补丁负责挂载原有入口。需要本地 `agy` 和账号，可能读取该账号凭据查询额度，并启动 CLI。The provider launches the signed-in CLI and can read local credentials to load plan and quota information. Native mode delegates tool execution to the CLI; the optional bridge uses DSH tools and can rewrite prompt text.
 
-从 0.4.3 起，发行包不再内置第三方 OAuth 客户端密钥。可选的 Cloud Code 查询遇到凭据过期时，插件只在已登录账号的环境中请求本机 `agy -p /usage` 刷新，并重新读取该账号凭据。若 CLI 不可用或未刷新，请在官方 CLI 重新登录。此变更不要求迁移 DSH 配置。
+从 0.4.3 起，发行包不再内置第三方 OAuth 客户端密钥。可选的 Cloud Code 查询遇到凭据过期时，插件只在已登录账号的环境中请求官方 CLI 刷新，并重新读取该账号凭据。若 CLI 不可用或未刷新，请在官方 CLI 重新登录。此变更不要求迁移 DSH 配置。
 
 本仓库和 LINUX DO 上的介绍帖已经公开。在 DSH 执行（`bridge`）模式下默认开启「提示词混淆」（可在设置页关闭）；切换为 Antigravity 执行（`native`）模式时自动关闭混淆并隐藏该开关。封号也已经出现。
 
@@ -19,8 +19,8 @@
 ```mermaid
 flowchart LR
     DSH[DSH agent loop] -->|stream| A[AntigravityAdapter]
-    A -->|ACP v1 stdio| F["agy acp --process-per-session"]
-    F -->|每个会话独立 worker| W[模型会话]
+    A -->|ACP v1 stdio| F["agy acp"]
+    F -->|桌面每会话独立 worker，Android 单进程| W[模型会话]
     W -->|HTTP MCP tools/call| B[127.0.0.1 MCP 桥]
     B -->|挂起，交给 DSH 执行| DSH
 ```
@@ -101,13 +101,15 @@ agy acp --agent dsh-bridge
 | 图片 | DSH 附件以 ACP 图片块发送；工具返回的图片以 MCP 图片内容回填 |
 | 工具输出上限 | `agy` 对每个 MCP 工具结果有 10,240 字节上限，超出时切掉中段。插件先把每个结果收敛到 9,600 UTF-8 字节：`read` 保留头部和从开头起的完整行，闭合 `</content>`，并在末尾写明已显示的行号范围与下一页的 `offset`（建议 `limit: 160`）；其他工具保留按行对齐的头部（约七成预算）与尾部（约三成），中间写明省略的字节数与行数及缩小查询的办法。`read` 的工具说明与系统提示同时要求超过约 180 行的文件分页读取 |
 | 取消与重试 | 取消发送 `session/cancel` 并释放挂起调用；错误映射到 `AUTH` / `QUOTA` / `RATE_LIMIT` / `TIMEOUT` / `TRANSPORT` / `SERVER`，由 `dsh-llm-retry` 退避重试。对话进行中切换工具执行方、提示词混淆或移除账号时，当前步骤以 `TRANSPORT` 立即结束并由 DSH 按新配置自动重试；`agy` 自身重试耗尽后输出的 `⚠ RESOURCE_EXHAUSTED (code 429)` 按 `RATE_LIMIT` 处理（换号或重试），不会当作回答显示 |
-| 额度 | 输入框旁药丸默认优先显示当前模型组每周剩余比例；当 5 小时窗口归零（`≤ 0.5%`）或进入低余量瓶颈（`< 15%` 且低于每周）时，药丸自动切换为显示 5 小时瓶颈并变红预警。点击展开可查看每周主卡与 5 小时次行详情及重置倒计时（默认 `quotaSource: cli` 仅调官方 `agy -p /usage --output-format json`，不读取 OAuth 凭据也不消耗模型额度，套餐档位向官方核对一次后本地缓存复用；切到 `cloudcode` 时直连 Cloud Code PA 接口并附加套餐徽标与预拉取模型权限）；药丸每 30 秒同步缓存状态，按**当前选中模型**用调度器同一规则解析服务账号后只读该账号自己的窗口，展开面板标注数字所属账号与套餐；账号未开通该模型时显示「未开通」而不是任何百分比；切换模型时旧读会被清空并按模型丢弃迟到的应答 |
+| 额度 | 输入框旁药丸默认优先显示当前模型组每周剩余比例；当 5 小时窗口归零（`≤ 0.5%`）或进入低余量瓶颈（`< 15%` 且低于每周）时，药丸自动切换为显示 5 小时瓶颈并变红预警。点击展开可查看每周主卡与 5 小时次行详情及重置倒计时。药丸每 30 秒同步缓存状态，按**当前选中模型**用调度器同一规则解析服务账号后只读该账号自己的窗口，展开面板标注数字所属账号与套餐；账号未开通该模型时显示「未开通」而不是任何百分比；切换模型时旧读会被清空并按模型丢弃迟到的应答 |
 | 降级线路判定与自动重答 | Gemini 4 旗舰（Hydrogen / Neon / Carbon / Argon）的每次生成都会留下 `gen_metadata` 账单，插件据此检查五类信号：128K 截断、缓存断崖、解码过快（按 wall 速度与该模型的上限比较，上限见 `fastDecodeWallTps`；正文常在思考后一次性吐出，不看正文 stream 速度）、2048 块缓存、High 及以上档位零思考。128K 截断单独即判为降级；其余信号在正常线路上也会单独出现，同一步至少命中两类才判为降级。默认上限取官方 Antigravity App 本地 60 天会话中各模型 wall 速度的 p99 再上浮约 20%（Hydrogen 274→330、Neon 146→175、Carbon 106→130、Argon 97→120 tok/s）；按这套规则，官方 App 的 Hydrogen 步骤误判率从 9.1% 降到 0.07%。判定点有两个：回答结束时，以及工具调用执行前。指纹只是对线路的统计推断，并不能证明这次回答质量差，所以是否干预由 `degradeAction` 决定，可在设置页「降智处理」行即时切换，无需重启。默认 `truncation`：只有计费输入被截到 128K 上限（`context_truncated`）时才拒收并重答，因为这说明模型没有看到完整请求。其余判定只记录、在额度胶囊里显示，回答照常交付，工具调用照常交给 DSH，并继续受 DSH 原有权限和审批约束。`observe` 只记录，从不拒收。`legacy` 对任何降级判定都拒收。拒收后本步以 `DEGRADED_ROUTE` 失败，DSH 的模型请求重试层约 1 秒后重跑同一步，插件在原 ACP 会话里发出重答指令。以下两种情况会换新会话重发：首轮刚被拦下、会话还没完成过一轮时，原样重发原问题；同会话重答已失败一次时，换一个带 `[reanswer:…]` 标记的新会话，并全量回放对话历史。预算有两层：同一请求最多 4 次，同一用户轮次的所有工具步骤合计最多 4 次。预算用满后，文字回答和工具调用都照常交付，并标记可能降级，不再以错误中止任务。整个过程不让账号冷却、不换号 |
 | 设置行 | 工具执行方、提示词混淆（仅 DSH 执行时显示）、上下文窗口、超长续写、降智处理、额度查询、额度切号在设置页使用统一行式控件：左侧标签、右侧当前值与 `›`，点开在同一张卡片内展开候选值（当前项打勾），选中即通过 `configure` 生效；其中「超长续写」仅在设置页卡片内提供，输入框模型菜单只保留「上下文」。显示别名在同一张卡片里编辑：分组名和各模型显示名只改菜单文案，路由 id 不变；保存失败时保留草稿 |
 
 ## 多账号
 
-同一个插件可以挂多个 Antigravity 账号，额度用尽时自动换号继续，对话不中断。模型推理全程只调官方 `agy` 二进制，没有模型转发层；额度查询默认走 `agy -p /usage`（不提取、不重放 OAuth token），仅在手动把「额度查询」切到「Cloud Code 直连」时才用本机 OAuth 凭据直连 Cloud Code PA 接口。
+同一个插件可以挂多个 Antigravity 账号，额度用尽时自动换号继续。模型推理全程只调官方 `agy` 二进制。默认额度查询在 `agy` 1.5.22 起使用 `agy usage --json`，由 CLI 判断登录状态；旧版仍在确认登录后调用 `agy -p /usage`，避免触发交互式登录。Windows 本机账号在 `agy` 1.5.28 起使用 `agy login --status` 识别邮箱。插件不导出 Windows 凭据管理器中的密钥；只有系统凭据、没有可读 OAuth 文件时，Cloud Code 直连会回退到 CLI 额度，套餐徽标可能不可用。
+
+Android/Termux、无桌面 Linux 和其他文件存储环境支持旧登录与统一登录。插件按 `AGY_UNIFIED_LOGIN` 和会话标记选择登录，保留统一登录的空标记文件，只在同一登录槽内比较刷新时间。无需把 `-unified` 文件改名为旧文件。只有独立账号沙箱允许反向同步，本机账号不回写用户的 CLI 目录。
 
 | 环节 | 做法 |
 |---|---|
@@ -193,7 +195,7 @@ Helium 使用[共享 Gemini 额度](https://antigravity.google/docs/plans.md)，
 | `fastDecodeWallTps` | `{ hydrogen: 330, neon: 175, carbon: 130, argon: 120 }` | 「解码过快」信号的 wall 速度上限（tok/s），按模型族设置，填 `0` 关闭该族的这一信号（可即时修改） |
 | `engineMode` | `native` | 工具执行方：`native`（默认）由 Antigravity 自带工具执行文件与命令操作，DSH 只补充子代理、技能、待办等不重叠的工具；`bridge` 由 DSH 执行全部工具（Antigravity 内置工具关闭）（可即时修改） |
 | `promptCloak` | `true` | 提示词混淆：仅在 `engineMode: bridge`（DSH 执行）下生效并默认开启（替换 5 句已知特征英文并在 5 字母以上英文散文词中插入零宽空格），可在设置页关闭；`engineMode: native`（Antigravity 执行）下强制关闭且隐藏该设置项（可即时修改） |
-| `quotaSource` | `cli` | 额度查询方式：默认 `cli` 仅调用本机 `agy -p /usage`（不提取 OAuth 凭据）；设为 `cloudcode` 则读取本机 OAuth 凭据直连 Cloud Code 接口获取套餐档位与预拉取模型权限（可即时修改） |
+| `quotaSource` | `cli` | 默认由本机 `agy` 查询额度；设为 `cloudcode` 则读取可用的本机 OAuth 凭据直连 Cloud Code 接口获取套餐档位与预拉取模型权限（可即时修改） |
 | `quotaSwitchThreshold` | `5` | 额度切号阈值（`0..50` 整数百分比，默认 `5`）：每周或 5 小时任一活跃窗口剩余不高于该百分比且池内存在更充裕账号时，提前轮询切到其他账号；设为 `0` 时仅在归零或上游报额度耗尽时切号（可在设置页「额度切号」即时修改） |
 | `longDecodeContinuations` | `3` | 自动续写次数（仅在设置页「超长续写」即时修改） |
 | `warmup` | `true` | 加载时启动进程并读取模型目录 |
@@ -209,7 +211,7 @@ Helium 使用[共享 Gemini 额度](https://antigravity.google/docs/plans.md)，
 - ACP 无采样参数通道，`temperature`、`stop`、`maxTokens` 不生效。
 - 逐步精确用量依赖 Node 内置 `node:sqlite` 与 `agy` 本地会话库（`gen_metadata` 表，老版本为 `steps` 表）；若运行环境缺少二者，自动回退为轮末按调用次数归一化的 `TokenUsage`。
 - `bridge` 模式下隔离目录通过 `dsh-bridge` 禁用全部内置工具，原生权限请求一律拒绝；`native` 模式下开放 `agy` 原生内置工具，并按当前会话 `sandbox:policy`（`read-only` / `workspace-write` / `danger-full-access`）逐次审批（`allow_once`）。
-- 多账号的凭据隔离依赖「每个账号一个 `$HOME`」：macOS 已内置空密码钥匙串步骤；Linux 通过断开 D-Bus 会话总线强制走该账号自己的 token 文件；Windows 凭据管理器绑定登录会话，不属于本插件的支持范围。
+- 多账号的凭据隔离依赖「每个账号一个 `$HOME`」：macOS 使用独立钥匙串；Linux、Android 和 Windows 的独立账号强制使用各自的凭据文件。Windows 只有本机账号复用系统凭据管理器。
 - 每个账号首次都需要一次浏览器授权；插件不会、也不能代替用户完成 Google 登录。
 
 ## 测试

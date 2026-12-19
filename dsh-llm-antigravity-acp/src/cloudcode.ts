@@ -18,11 +18,11 @@
  * @module dsh-llm-antigravity-acp/cloudcode
  */
 
-import { proxyUrlFromEnv, type AccountLayout } from './accounts.ts'
+import { accountEnv, proxyUrlFromEnv, type AccountLayout } from './accounts.ts'
 import type { CatalogModel } from './catalog.ts'
 import { EFFORTS, type Effort } from './config.ts'
 import { decodeStoredCredential, readStoredCredentialRaw } from './credential.ts'
-import type { CommandRunner } from './preflight.ts'
+import { usageCommand, type CommandRunner } from './preflight.ts'
 import type { QuotaBucket, QuotaGroup } from './quota.ts'
 
 /** Normalized subscription tier of an Antigravity account. */
@@ -155,7 +155,7 @@ export async function readAccountOAuthCredential(
   run: CommandRunner,
   platform: NodeJS.Platform = process.platform,
 ): Promise<StoredOAuthCredential | undefined> {
-  const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined)
+  const raw = await readStoredCredentialRaw({ ...layout, env: accountEnv(layout, platform) }, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined)
   return raw === undefined ? undefined : parseStoredOAuthCredential(raw)
 }
 
@@ -204,6 +204,7 @@ export function createCloudCodeTransport(run: CommandRunner): CloudCodeTransport
 function renewOnce(options: {
   layout: AccountLayout
   binary?: string | undefined
+  version?: string | undefined
   runCommand: CommandRunner
   platform?: NodeJS.Platform
   env?: NodeJS.ProcessEnv
@@ -213,7 +214,7 @@ function renewOnce(options: {
     if (attempted || !options.binary || !previous.refreshToken || !options.env) return undefined
     attempted = true
     try {
-      const result = await options.runCommand([options.binary, '-p', '/usage', '--output-format', 'json'], 45_000, options.env)
+      const result = await options.runCommand(usageCommand(options.binary, options.version), 45_000, options.env)
       if (result.code !== 0) return undefined
       const fresh = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform)
       if (!fresh?.accessToken || fresh.accessToken === previous.accessToken) return undefined
@@ -916,6 +917,7 @@ export function parseVerificationRequired(body: unknown): { message: string, ver
 export async function readSubscriptionPlan(options: {
   layout: AccountLayout
   binary?: string | undefined
+  version?: string | undefined
   env?: NodeJS.ProcessEnv
   runCommand: CommandRunner
   transport?: CloudCodeTransport
@@ -982,6 +984,7 @@ export async function readSubscriptionPlan(options: {
 export async function inspectCloudCodeAccount(options: {
   layout: AccountLayout
   binary?: string | undefined
+  version?: string | undefined
   env?: NodeJS.ProcessEnv
   runCommand: CommandRunner
   transport?: CloudCodeTransport
