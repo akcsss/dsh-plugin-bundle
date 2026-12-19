@@ -17,9 +17,10 @@
  *    Argon weekly bucket (`gemini-argon-wtu-weekly`) separately from Gemini 3.8.
  * @module dsh-llm-antigravity-acp/cloudcode
  */
-import { proxyUrlFromEnv } from "./accounts.js";
+import { accountEnv, proxyUrlFromEnv } from "./accounts.js";
 import { EFFORTS } from "./config.js";
 import { decodeStoredCredential, readStoredCredentialRaw } from "./credential.js";
+import { usageCommand } from "./preflight.js";
 /** Fallback order: Daily first (authoritative live usage), Sandbox second. Production `cloudcode-pa` rejects consumer OAuth tokens with HTTP 429 and is excluded. */
 export const CLOUD_CODE_HOSTS = [
     'https://daily-cloudcode-pa.googleapis.com',
@@ -107,7 +108,7 @@ export function parseStoredOAuthCredential(raw) {
  * @returns the stored credential, or undefined when not signed in.
  */
 export async function readAccountOAuthCredential(layout, run, platform = process.platform) {
-    const raw = await readStoredCredentialRaw(layout, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined);
+    const raw = await readStoredCredentialRaw({ ...layout, env: accountEnv(layout, platform) }, run, platform, (blob) => parseStoredOAuthCredential(blob) !== undefined);
     return raw === undefined ? undefined : parseStoredOAuthCredential(raw);
 }
 /**
@@ -166,7 +167,7 @@ function renewOnce(options, previous) {
             return undefined;
         attempted = true;
         try {
-            const result = await options.runCommand([options.binary, '-p', '/usage', '--output-format', 'json'], 45_000, options.env);
+            const result = await options.runCommand(usageCommand(options.binary, options.version), 45_000, options.env);
             if (result.code !== 0)
                 return undefined;
             const fresh = await readAccountOAuthCredential(options.layout, options.runCommand, options.platform);

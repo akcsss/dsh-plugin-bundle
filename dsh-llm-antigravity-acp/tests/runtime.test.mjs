@@ -577,6 +577,94 @@ test('the ACP client identifies as the official Antigravity client with the agy 
   assert.ok(flag > 0, `agy acp argv carries the user-agent override: ${JSON.stringify(argv)}`)
   assert.equal(argv[flag + 1], 'antigravity')
   assert.equal(argv[0], 'acp')
+  assert.equal(argv.includes('--process-per-session'), process.platform !== 'android')
+})
+
+test('#26: Windows machine identity and quota come from agy without a plaintext export', async () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  const { HOME, USERPROFILE } = process.env
+  const isolated = mkdtempSync(join(tmpdir(), 'agy-test-wincred-'))
+  process.env.HOME = process.env.USERPROFILE = isolated
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  try {
+    let signedIn = true
+    const calls = []
+    const { runtime, home } = makeRuntime({ host: {
+      runCommand: async argv => {
+        calls.push(argv.slice(1))
+        if (argv[1] === '--version') return { code: 0, stdout: '1.6.0', stderr: '' }
+        if (argv[1] === 'login') return { code: 0, stdout: 'Signed in as local@example.test (Google OAuth).', stderr: '' }
+        if (argv[1] === 'usage') return signedIn
+          ? { code: 0, stdout: JSON.stringify({ command: { data: { groups: [] } } }), stderr: '' }
+          : { code: 1, stdout: '', stderr: 'Error: Please sign in to view account usage.' }
+        throw new Error('unexpected command')
+      },
+    } })
+    await runtime.refreshAccountEmails()
+    assert.equal(runtime.accounts()[0].homeDir, isolated)
+    assert.equal(runtime.accounts()[0].email, 'local@example.test')
+    assert.equal((await runtime.quotaFor('default', true)).status, 'ok')
+    signedIn = false
+    assert.equal((await runtime.quotaFor('default', true)).notSignedIn, true)
+    assert.equal(runtime.accounts()[0].email, undefined)
+    assert.equal(existsSync(join(home, 'agy', 'antigravity-oauth-token')), false)
+    assert.ok(calls.some(args => args.join(' ') === 'login --status'))
+    assert.deepEqual(calls.filter(args => args[0] !== '--version' && args[0] !== 'login'), [['usage', '--json'], ['usage', '--json']])
+    await runtime.dispose()
+  } finally {
+    Object.defineProperty(process, 'platform', original)
+    if (HOME === undefined) delete process.env.HOME; else process.env.HOME = HOME
+    if (USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = USERPROFILE
+  }
+})
+
+test('#27: Termux runs concurrent sessions over single-process ACP in both engines', async () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'android' })
+  try {
+    for (const engineMode of ['native', 'bridge']) {
+      const root = mkdtempSync(join(tmpdir(), 'agy-termux-'))
+      const argvLog = join(root, 'argv.jsonl')
+      const { adapter, mcps } = makeRuntime({
+        config: { engineMode, accounts: [{ id: 'android', displayName: '', home: root, enabled: true, env: {}, visibleModels: [], contextWindow: 0 }] },
+        env: { FAKE_AGY_ARGV: argvLog },
+        onSpawnEnv: env => assert.equal(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1'),
+        host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.5.30' : '{}', stderr: '' }) },
+      })
+      const replies = await Promise.all(['first', 'second'].map(sessionId => collect(adapter.stream({
+        provider: 'antigravity', model: 'gemini-4-argon', sessionId, messages: [sys, user('u1', sessionId)],
+      }))))
+      assert.ok(replies.every(chunks => finishOf(chunks).reason.kind === 'stop'))
+      const argv = JSON.parse(readFileSync(argvLog, 'utf8').trim())
+      assert.equal(argv.includes('--process-per-session'), false)
+      assert.equal(argv.includes('--agent'), engineMode === 'bridge')
+      assert.equal(new Set(mcps().map(entry => entry.session)).size, 2)
+    }
+  } finally { Object.defineProperty(process, 'platform', original) }
+})
+
+test('#27: idle Android front reopens on unified login but not an ordinary refresh', async () => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'android' })
+  try {
+    const root = mkdtempSync(join(tmpdir(), 'agy-termux-relogin-'))
+    const { runtime } = makeRuntime({
+      config: { accounts: [{ id: 'android', displayName: '', home: root, enabled: true, env: {}, visibleModels: [], contextWindow: 0 }] },
+      host: { runCommand: async argv => ({ code: 0, stdout: argv.includes('--version') ? '1.6.0' : '{}', stderr: '' }) },
+    })
+    const before = await runtime.ensureReady('android')
+    const dir = join(root, 'home', '.gemini', 'antigravity-cli')
+    mkdirSync(dir, { recursive: true })
+    const token = join(dir, 'antigravity-oauth-token-unified')
+    writeFileSync(token, JSON.stringify({ id_token_email: 'fresh@example.test' }))
+    writeFileSync(`${token}-session`, '')
+    const active = await runtime.ensureReady('android')
+    assert.notEqual(before, active)
+    assert.ok(existsSync(join(root, 'gemini', 'agy', 'antigravity-oauth-token-unified-session')))
+    writeFileSync(token, JSON.stringify({ id_token_email: 'fresh@example.test', token: { access_token: 'updated' } }))
+    assert.equal(await runtime.ensureReady('android'), active)
+    await runtime.dispose()
+  } finally { Object.defineProperty(process, 'platform', original) }
 })
 
 test('acpClientVersion keeps the agy semver and falls back to 1.5.5', () => {

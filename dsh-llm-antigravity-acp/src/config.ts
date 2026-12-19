@@ -75,8 +75,7 @@ export type EngineMode = typeof ENGINE_MODES[number]
 
 /**
  * How plan quota and account metadata are queried:
- * - `cli`: run `agy -p /usage --output-format json` only, without reading or
- *   replaying OAuth tokens outside the official CLI.
+ * - `cli`: ask the official CLI for usage (`agy usage --json` since 1.5.22).
  * - `cloudcode`: read stored OAuth tokens directly against Cloud Code PA
  *   (`loadCodeAssist`, `retrieveUserQuotaSummary`, `fetchAvailableModels`).
  */
@@ -143,7 +142,7 @@ export interface Config {
   longDecodeContinuations: Volatile<number>
   /** Start the ACP process and read the model catalog at plugin load. */
   warmup: boolean
-  /** Minimum interval between quota refreshes through `agy -p /usage`. */
+  /** Minimum interval between CLI quota refreshes. */
   quotaTtlMs: number
   /** Intervention level of the Gemini 4 flagship (Hydrogen / Neon / Carbon / Argon) route-health fingerprint; see {@link DEGRADE_ACTIONS}. */
   degradeAction: Volatile<DegradeAction>

@@ -1,7 +1,7 @@
 /**
  * Shared storage layer for an account's Antigravity login blob: the one place
  * that knows how `agy` stores credentials (`go-keyring-base64:`-prefixed
- * base64 JSON in the OS keychain, plain JSON in `antigravity-oauth-token`).
+ * base64 JSON in the OS keychain, plain JSON in the active OAuth file).
  *
  * Both the account pool (which only needs the email) and the Cloud Code client
  * (which needs the whole OAuth credential) decode the same blobs, so the keychain
@@ -13,6 +13,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { loginFiles } from './credential-files.ts'
 import type { CommandRunner } from './preflight.ts'
 
 /** Prefix `agy` writes in front of the base64 JSON blob stored by `go-keyring`. */
@@ -26,6 +27,7 @@ export interface CredentialLayout {
   homeDir: string
   /** `--app-data-dir` that owns the `antigravity-oauth-token` fallback file. */
   appDir: string
+  env?: NodeJS.ProcessEnv
 }
 
 /**
@@ -63,7 +65,7 @@ export async function unlockAccountKeychain(layout: Pick<CredentialLayout, 'home
 
 /**
  * Read one account's raw stored credential: the sandboxed keychain first, the
- * `antigravity-oauth-token` file second. A keychain blob the caller cannot use
+ * active token file second. A keychain blob the caller cannot use
  * (`accept` returns false) falls through to the file exactly as before.
  *
  * macOS resolves the default keychain from `$HOME/Library/Keychains`, so a
@@ -81,29 +83,22 @@ export async function readStoredCredentialRaw(
   platform: NodeJS.Platform = process.platform,
   accept: (raw: string) => boolean = () => true,
 ): Promise<string | undefined> {
-  if (platform === 'darwin') {
+  const files = loginFiles(layout.appDir, layout.homeDir, layout.env)
+  const keychain = platform === 'darwin' && !files.forced && (!files.unified || files.desktop)
+  if (keychain) {
     if (!layout.system) await unlockAccountKeychain(layout, run)
-    const argv = ['security', 'find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']
+    const account = files.desktop ? 'antigravity-unified' : 'antigravity'
+    const argv = ['security', 'find-generic-password', '-s', 'gemini', '-a', account, '-w']
     const stored = layout.system ? await run(argv, 10_000) : await run(argv, 10_000, { HOME: layout.homeDir })
-    if (stored.code === 0 && accept(stored.stdout)) return stored.stdout
+    if (stored.code === 0 && stored.stdout.trim() && accept(stored.stdout)) return stored.stdout
   }
-  const candidates = [
-    join(layout.appDir, 'antigravity-oauth-token'),
-    ...(!layout.system || platform !== 'darwin'
-      ? [
-        join(layout.homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
-        join(layout.homeDir, '.gemini', 'antigravity', 'antigravity-oauth-token'),
-      ]
-      : []),
-  ]
-  for (const file of candidates) {
-    if (!existsSync(file)) continue
-    try {
-      const raw = readFileSync(file, 'utf8')
-      if (accept(raw)) return raw
-    } catch {
-      // Try next candidate.
-    }
+  if (files.signedOut) return undefined
+  const file = layout.system && keychain ? files.app : files.newest
+  if (!file) return undefined
+  try {
+    const raw = readFileSync(file.path, 'utf8')
+    return raw.trim() && accept(raw) ? raw : undefined
+  } catch {
+    return undefined
   }
-  return undefined
 }

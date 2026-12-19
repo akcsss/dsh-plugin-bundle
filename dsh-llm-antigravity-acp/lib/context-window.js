@@ -1,6 +1,6 @@
 /** Keep agy's compaction target separate from model capacity and single-message replay limits. */
 import { statSync } from 'node:fs';
-import { assertSupportedAgyVersion, checkUnlock, defaultPatchScript, readVersion, resolveAgyBinary, LOCKED_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
+import { agyAtLeast, assertSupportedAgyVersion, checkUnlock, defaultPatchScript, readVersion, resolveAgyBinary, LOCKED_CONTEXT_WINDOW, UNLOCKED_CONTEXT_WINDOW, } from "./preflight.js";
 export const COMPACT_ENV = 'AGY_CLI_AUTO_COMPACT_OVERRIDE';
 const OFFICIAL_DEFAULT = 512_000;
 // Conservative plugin policy, not a claim about every model's physical capacity.
@@ -8,11 +8,7 @@ const OFFICIAL_DEFAULT = 512_000;
 export const OFFICIAL_LIMIT = 786_432;
 /** agy 1.5.32 is the first release that honors the override in ACP, not just the TUI. */
 export function supportsAcpCompact(version) {
-    const match = /^(?:(?:antigravity(?:\s+cli)?|agy)\s+)?v?(\d+)\.(\d+)\.(\d+)(?:\s|[+-]|$)/i.exec(version.trim());
-    if (!match)
-        return false;
-    const major = Number(match[1]), minor = Number(match[2]), patch = Number(match[3]);
-    return major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 32)));
+    return agyAtLeast(version, [1, 5, 32]) === true;
 }
 /** Parse documented decimal K/M and model-relative percentage overrides. */
 export function compactTokens(value, capacity = UNLOCKED_CONTEXT_WINDOW) {

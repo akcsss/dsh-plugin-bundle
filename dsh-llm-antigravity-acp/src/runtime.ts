@@ -20,7 +20,7 @@ import {
   type Conversation, type SteerHandoff,
 } from './acp-session.ts'
 import {
-  AccountPool, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail,
+  AccountPool, accountEnv, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail,
   SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, type AccountAdmin, type AccountLayout, type AccountStatus,
   type CooldownKey, type Family, type LoginResult, type LoginTicket,
 } from './accounts.ts'
@@ -29,6 +29,7 @@ import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchTh
 import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
 import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
 import { COMPACT_ENV, ContextProbe, officialWindow } from './context-window.ts'
+import { loginFiles } from './credential-files.ts'
 import { forgetCachedPlan, readCachedPlan, writeCachedPlan } from './plan-cache.ts'
 import {
   AGENT_TOOL_PREFIX, inputPrompt, LOCKED_REPLAY_BUDGET_BYTES, prepareNativeRequest,
@@ -40,7 +41,7 @@ import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
 import { hasNativeMirrorTool, NATIVE_MIRROR_TOOL_NAME, type NativeMirrorArgs, type NativeMirrorOutput } from './native-mirror.ts'
 import {
-  BRIDGE_AGENT, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
+  agyAtLeast, BRIDGE_AGENT, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
   resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
 } from './preflight.ts'
 import { blockingExhaustedBucket, effectiveRemainingFraction, groupKindOf, QUOTA_EXHAUSTED_FRACTION, QuotaReader, resolveModelQuota, type QuotaSnapshot } from './quota.ts'
@@ -290,7 +291,7 @@ export class AntigravityRuntime implements AccountAdmin {
   /** Shared in-flight unparameterized `warmup()` pass so concurrent callers join instead of spawning duplicate ACP processes. */
   private warmupInFlight: Promise<void> | undefined
   private readonly contextProbe: ContextProbe
-  private readonly frontWindows = new WeakMap<AcpProcess, { version: string; binary: string; limit: number }>()
+  private readonly frontWindows = new WeakMap<AcpProcess, { version: string; binary: string; limit: number; login: string }>()
   private disposed = false
   private disposing: Promise<void> | undefined
 
@@ -319,7 +320,8 @@ export class AntigravityRuntime implements AccountAdmin {
       callTool: request => this.callTool(request),
       authorize: (tenantKey, bearerToken) => this.authorizeTenant(tenantKey, bearerToken),
     }, { keepAliveMs: host.config.keepAliveMs, log: message => host.log.info(message) })
-    this.quota = new QuotaReader(() => this.binary, host.runCommand, host.config.quotaTtlMs, host.cloudCodeTransport, () => this.quotaSource())
+    this.quota = new QuotaReader(() => this.binary, host.runCommand, host.config.quotaTtlMs, host.cloudCodeTransport,
+      () => this.quotaSource(), () => this.contextProbe.current?.version)
     this.trackEmailRefresh()
     this.sweeper = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS)
     this.sweeper.unref?.()
@@ -894,21 +896,39 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
+  /** Ask agy for the Windows machine identity without copying WinCred into the plugin. */
+  private async slotEmail(slot: AccountSlot): Promise<string | undefined> {
+    const env = accountEnv(slot.layout)
+    if (process.platform === 'win32' && slot.layout.system && env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== '1') {
+      const cli = this.contextProbe.current ?? await this.contextProbe.inspect('metadata').catch(() => undefined)
+      if (cli && agyAtLeast(cli.version, [1, 5, 28])) {
+        const status = await this.host.runCommand([cli.binary, 'login', '--status'], 10_000, env).catch(() => undefined)
+        const text = status && `${status.stdout}\n${status.stderr}`
+        if (status?.code === 0 && text) return /^Signed in as\s+([^\s@]+@[^\s@]+?)(?:\s|\.?$)/im.exec(text)?.[1] ?? slot.email
+        if (status?.code === 1 && text && /not signed in/i.test(text)) return undefined
+        return slot.email
+      }
+    }
+    return readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
+  }
+
   /** One uncached account-email pass; records its completion for {@link EMAIL_REFRESH_TTL_MS}. */
   private async refreshAccountEmailsOnce(): Promise<void> {
     await Promise.all([...this.slots.values()].map(async (slot) => {
       if (this.disposed) return
-      const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
+      const email = await this.slotEmail(slot)
       if (this.disposed) return
-      const wasSignedIn = slot.email !== undefined && slot.email.length > 0
+      if (slot.email && slot.email !== email) {
+        this.quota.forget(slot.layout.id)
+        if (slot.process) this.frontWindows.delete(slot.process)
+        slot.preflight = undefined
+        if (this.clearSlotAuthState(slot)) this.notifyModelsChanged()
+      }
       slot.email = email
       if (email === undefined || email.length === 0) {
         slot.verification = undefined
-        if (wasSignedIn && this.clearSlotAuthState(slot)) {
-          this.notifyModelsChanged()
-        }
       } else if (this.quotaSource() === 'cloudcode') {
-        const snap = await this.quota.readFor(slot.layout.id, slot.env, false, slot.layout).catch(() => undefined)
+        const snap = await this.quota.readFor(slot.layout.id, accountEnv(slot.layout), false, slot.layout).catch(() => undefined)
         if (!this.disposed && snap !== undefined) noteVerification(slot, snap)
         if (!this.disposed && snap !== undefined && snap.status === 'ok') {
           this.applyQuotaToSlot(slot, snap)
@@ -964,7 +984,8 @@ export class AntigravityRuntime implements AccountAdmin {
       const plan = await readSubscriptionPlan({
         layout: slot.layout,
         binary: this.binary,
-        env: slot.env,
+        version: this.contextProbe.current?.version,
+        env: accountEnv(slot.layout),
         runCommand: this.host.runCommand,
         ...this.host.cloudCodeTransport !== undefined ? { transport: this.host.cloudCodeTransport } : {},
       })
@@ -1107,7 +1128,7 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     }
     const effectiveForce = force || this.hasElapsedExhaustedBucket(id, Date.now())
-    const snapshot = await this.quota.readFor(id, slot.env, effectiveForce, slot.layout)
+    const snapshot = await this.quota.readFor(id, accountEnv(slot.layout), effectiveForce, slot.layout)
     noteVerification(slot, snapshot)
     if (snapshot.notSignedIn === true) {
       const catalogChanged = this.clearSlotAuthState(slot)
@@ -1368,13 +1389,20 @@ export class AntigravityRuntime implements AccountAdmin {
     return false
   }
 
+  /** A normal same-slot token refresh must not restart a running agent. */
+  private frontLogin(layout: AccountLayout, env: NodeJS.ProcessEnv): string {
+    const files = loginFiles(layout.appDir, layout.homeDir, env)
+    return `${files.forced}:${files.unified}:${!!files.newest}`
+  }
+
   /** A CLI environment is fixed at spawn. Preserve resumable sessions, never interrupt a live turn. */
   private retireStaleFront(slot: AccountSlot, opening?: Conversation): void {
     const proc = slot.process
     const cli = this.contextProbe.current
     if (!proc || !cli?.unlock || slot.starting || this.frontBusy(slot, opening)) return
     const launch = this.frontWindows.get(proc)
-    if (launch?.version === cli.version && launch.binary === cli.binary && launch.limit === this.accountWindow(slot.layout)) return
+    if (launch?.version === cli.version && launch.binary === cli.binary && launch.limit === this.accountWindow(slot.layout)
+      && launch.login === this.frontLogin(slot.layout, accountEnv(slot.layout))) return
     for (const conv of this.conversations.values()) {
       if (conv.process !== proc) continue
       this.persistConversation(conv)
@@ -1439,7 +1467,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     if (accountId !== undefined) {
       const target = this.slotFor(accountId)
-      target.email = await readAccountEmail(target.layout, this.host.runCommand).catch(() => undefined)
+      target.email = await this.slotEmail(target)
       if (this.disposed) return
       if (target.email !== undefined && target.email.length > 0 && this.quotaSource() === 'cloudcode') {
         const snap = await this.quotaFor(target.layout.id, true).catch(() => undefined)
@@ -3116,6 +3144,13 @@ export class AntigravityRuntime implements AccountAdmin {
     try {
       const preflight = await this.runPreflightSlot(slot, engineMode)
       if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
+      // Preflight may be cached across a terminal login. Single-process ACP
+      // resolves its credentials at startup, before the first session/new.
+      slot.env = accountEnv(slot.layout)
+      if (!syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, false, slot.env)) {
+        throw new LlmError('Antigravity CLI signed out. Sign in again before starting a session.', 'AUTH')
+      }
+      const login = this.frontLogin(slot.layout, slot.env)
       syncBridgeAgent(preflight.home, engineMode)
       await this.bridge.start()
       if (this.disposed) throw new LlmError(labeled('TRANSPORT', 'Antigravity provider was disposed'), 'TRANSPORT')
@@ -3131,7 +3166,8 @@ export class AntigravityRuntime implements AccountAdmin {
         '--gemini-dir', preflight.home,
         '--app-data-dir', 'agy',
         ...(engineMode === 'bridge' ? ['--agent', BRIDGE_AGENT] : []),
-        '--process-per-session',
+        // The Android front tries to exec the subcommand "acp" as a worker path.
+        ...(process.platform === 'android' ? [] : ['--process-per-session']),
         '--disable-telemetry',
         ...(engineMode === 'bridge' ? ['--override_user_agent_name', 'antigravity'] : []),
         '--log-file', preflight.logFile,
@@ -3149,7 +3185,7 @@ export class AntigravityRuntime implements AccountAdmin {
         clientVersion: engineMode === 'native' ? this.fingerprints.pluginVersion() : acpClientVersion(preflight.version),
         log: message => this.host.log.warn(message),
       })
-      this.frontWindows.set(proc, { version: preflight.version, binary: preflight.binary, limit })
+      this.frontWindows.set(proc, { version: preflight.version, binary: preflight.binary, limit, login })
       proc.onExit(error => this.onProcessExit(proc as AcpProcess, error))
       await proc.start(120_000)
       if (this.disposed) {
@@ -3205,7 +3241,7 @@ export class AntigravityRuntime implements AccountAdmin {
         )
       }
       await ensureLayout(slot.layout, this.host.runCommand, process.platform, engineMode)
-      const email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
+      const email = await this.slotEmail(slot)
       slot.email = email
       const result: PreflightResult = {
         binary,
@@ -3303,7 +3339,9 @@ export class AntigravityRuntime implements AccountAdmin {
     tools: readonly BridgeTool[],
     proc: AcpProcess,
   ): Promise<void> {
-    syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, !slot.layout.system && process.platform !== 'darwin')
+    if (!syncOAuthToken(slot.layout.geminiDir, slot.layout.homeDir, !slot.layout.system && process.platform !== 'darwin', slot.env)) {
+      throw new LlmError('Antigravity CLI signed out. Sign in again before starting a session.', 'AUTH')
+    }
     this.pool.touch(slot.layout.id)
     conv.reportedToolCalls.clear()
     conv.advertisedTools = [...tools]
@@ -4572,7 +4610,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const command = loginCommand(slot.layout, binary)
     this.logins.get(accountId)?.child.terminate()
     this.logins.delete(accountId)
-    const child = this.host.spawnAcp([binary, 'acp', '--login'], slot.layout.workspace, slot.env)
+    const child = this.host.spawnAcp([binary, 'acp', '--login'], slot.layout.workspace, accountEnv(slot.layout))
     const url = await readLoginUrl(child, 45_000)
     if (this.disposed) {
       child.terminate()
@@ -4605,10 +4643,10 @@ export class AntigravityRuntime implements AccountAdmin {
       session.child.terminate()
       return { ok: false, email: undefined, error: 'The sign-in did not finish within 120 seconds.' }
     }
-    let email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
+    let email = await this.slotEmail(slot)
     for (let attempt = 0; email === undefined && outcome.code === 0 && attempt < 3; attempt++) {
       await delay(150)
-      email = await readAccountEmail(slot.layout, this.host.runCommand).catch(() => undefined)
+      email = await this.slotEmail(slot)
     }
     slot.email = email
     this.quota.clear()
@@ -4616,6 +4654,11 @@ export class AntigravityRuntime implements AccountAdmin {
     this.emailRefreshAt = 0
     const ok = email !== undefined || outcome.code === 0
     if (ok) {
+      // Even a same-slot re-login can replace the identity. Retire the old
+      // process on the next idle request rather than interrupt a live tool.
+      slot.env = accountEnv(slot.layout)
+      slot.preflight = undefined
+      if (slot.process) this.frontWindows.delete(slot.process)
       if (this.clearSlotAuthState(slot, { keepEmail: true })) this.notifyModelsChanged()
     }
     return {
