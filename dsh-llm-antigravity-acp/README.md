@@ -2,6 +2,8 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
+**0.4.8**：新增 Google 企业版与团队版套餐识别及专属徽标标注（覆盖 `Gemini Teams Standard` / `Gemini Teams Premium`、`Workspace Pay-As-You-Go`、`Google AI Ultra for Business`、`Gemini Enterprise Standard / Plus / Ultra / PAYG / EDU` 及 Google Workspace 各版本），自动修正旧缓存将 `Gemini Teams Premium` 误标为 `PRO` 的问题；适配企业/团队套餐无个人 5h/周进度条的配额展示与 `-paygo-disabled` 模型权限解析。
+
 **0.4.7**：修复 [Windows 本机额度误报未登录](https://github.com/lili-luo/dsh-plugin-bundle/issues/26) 和 [Android/Termux 新建会话失败](https://github.com/lili-luo/dsh-plugin-bundle/issues/27)，兼容 `agy` 统一登录。Windows 用户无需导出凭据；Android 请使用 `agy` 1.5.26 或更高版本。
 
 ## 使用前请先看
