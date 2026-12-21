@@ -282,8 +282,13 @@ test('cancellation aborts the step and the next turn rebuilds', async () => {
   const { adapter, prompts } = makeRuntime()
   const controller = new AbortController()
   const base = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'S7' }
-  setTimeout(() => controller.abort(), 150)
-  const chunks = await collect(adapter.stream({ ...base, signal: controller.signal, messages: [sys, user('u1', 'SLEEP 2000')] }))
+  // Abort a prompt already in flight, independently of cold-start latency.
+  const chunks = []
+  for await (const chunk of adapter.stream({ ...base, signal: controller.signal, messages: [sys, user('u1', 'SLEEP 2000')] })) {
+    chunks.push(chunk)
+    if (chunk.type === 'reasoning-delta') controller.abort()
+  }
+  assert.equal(prompts().length, 1)
   assert.equal(finishOf(chunks).reason.kind, 'aborted')
   await collect(adapter.stream({ ...base, messages: [sys, user('u1', 'SLEEP 2000'), assistant('a1', [{ type: 'text', text: 'partial' }]), user('u2', 'again')] }))
   const rebuilt = prompts().at(-1)

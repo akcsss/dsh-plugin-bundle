@@ -16,7 +16,7 @@ import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, 
 import { AccountPool, accountEnv, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./catalog.js";
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS } from "./config.js";
-import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice } from "./conversation.js";
+import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isModelCapacityFailure, isReanswerFailure, pumpStep, relayNotice } from "./conversation.js";
 import { readSubscriptionPlan, VerificationRequiredError } from "./cloudcode.js";
 import { COMPACT_ENV, ContextProbe, officialWindow } from "./context-window.js";
 import { loginFiles } from "./credential-files.js";
@@ -32,7 +32,7 @@ import { RouteHealth } from "./route-health.js";
 import { RunFingerprintCache } from "./run-fingerprint.js";
 import { SessionStore } from "./session-store.js";
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel } from "./slots.js";
-import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools, } from "./tool-bridge.js";
+import { answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode, MAX_EAGER_BRIDGE_TOOL_BYTES, nativeReplayRisk, resolveActiveToolSchemas, toBridgeTools, } from "./tool-bridge.js";
 import { hasGenMetadata, isGemini4Flagship, peekMaxGenMetadataIdx, peekMaxModelStepIdx, readGenUsageAfter, readModelStepTail, readModelStepsAfter, sessionDbPath, } from "./usage-db.js";
 import { delay, digest, KeyedMutex } from "./util.js";
 // The tool-bridge helpers stay importable from this module for existing consumers.
@@ -53,6 +53,35 @@ const SWEEP_INTERVAL_MS = 15_000;
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024;
 const LOW_MEMORY_IDLE_TTL_MS = 60_000;
 const WARMUP_ACP_CONCURRENCY = 3;
+/** Preserve the original failure for scheduling while forbidding automatic replay. */
+class InterruptedNativeAction extends Error {
+    failure;
+    constructor(failure) {
+        super(failure.message, { cause: failure });
+        this.failure = failure;
+    }
+}
+/** A mirror counts only after both ACP completion and a successful DSH tool result. */
+function nativeActionUnconfirmed(conv, turn, messages) {
+    const actions = new Set(turn.nativeActions);
+    for (const [id, call] of conv.reportedToolCalls) {
+        if (nativeReplayRisk(call))
+            actions.add(id);
+    }
+    if (actions.size === 0)
+        return false;
+    const recorded = new Set();
+    for (const message of messages) {
+        if (message.role === 'tool' && !message.isError)
+            recorded.add(message.toolCallId);
+    }
+    for (const id of actions) {
+        const mirrorId = turn.completedMirrors.get(id);
+        if (mirrorId === undefined || !recorded.has(mirrorId))
+            return true;
+    }
+    return false;
+}
 function availableMemoryBytes() {
     // On macOS and Linux, `os.freemem()` excludes reclaimable page cache; prefer
     // `process.availableMemory()` so healthy hosts do not drop into 60s eviction.
@@ -551,6 +580,7 @@ export class AntigravityRuntime {
         slot.subscriptionTier = undefined;
         slot.subscriptionName = undefined;
         slot.verification = undefined;
+        slot.relogin = undefined;
         slot.availableModels = undefined;
         slot.catalogObserved = false;
         slot.effortsByModel = undefined;
@@ -763,12 +793,19 @@ export class AntigravityRuntime {
                 if (this.clearSlotAuthState(slot))
                     this.notifyModelsChanged();
             }
+            if (email && slot.relogin?.notSignedIn && !slot.email)
+                slot.relogin = undefined;
             slot.email = email;
             if (email === undefined || email.length === 0) {
                 slot.verification = undefined;
             }
+            else if (slot.relogin !== undefined) {
+                return;
+            }
             else if (this.quotaSource() === 'cloudcode') {
                 const snap = await this.quota.readFor(slot.layout.id, accountEnv(slot.layout), false, slot.layout).catch(() => undefined);
+                if (slot.relogin !== undefined || this.slots.get(slot.layout.id) !== slot)
+                    return;
                 if (!this.disposed && snap !== undefined)
                     noteVerification(slot, snap);
                 if (!this.disposed && snap !== undefined && snap.status === 'ok') {
@@ -975,11 +1012,23 @@ export class AntigravityRuntime {
                     : 'No enabled Antigravity account is configured.',
             };
         }
+        const prior = slot.relogin;
+        if (prior && !force) {
+            return {
+                status: 'error', updatedAt: new Date(prior.at).toISOString(), groups: [], error: prior.message,
+                ...(prior.notSignedIn ? { notSignedIn: true } : {}),
+            };
+        }
         const effectiveForce = force || this.hasElapsedExhaustedBucket(id, Date.now());
         const snapshot = await this.quota.readFor(id, accountEnv(slot.layout), effectiveForce, slot.layout);
+        if (this.disposed || this.slots.get(id) !== slot || prior !== slot.relogin)
+            return snapshot;
+        if (snapshot.status === 'ok')
+            slot.relogin = undefined;
         noteVerification(slot, snapshot);
         if (snapshot.notSignedIn === true) {
             const catalogChanged = this.clearSlotAuthState(slot);
+            slot.relogin = { message: snapshot.error ?? 'Sign in to Antigravity again.', at: Date.now(), notSignedIn: true };
             this.emailRefreshAt = 0;
             if (catalogChanged)
                 this.notifyModelsChanged();
@@ -1182,7 +1231,8 @@ export class AntigravityRuntime {
                 homeDir: layout.homeDir,
                 geminiDir: layout.geminiDir,
                 state: slot?.state ?? 'idle',
-                error: slot?.error ?? undefined,
+                error: slot?.relogin?.message ?? slot?.error ?? undefined,
+                ...(slot?.relogin !== undefined ? { reloginRequired: true } : {}),
                 cooldowns: this.pool.cooldowns(layout.id),
                 sessions: sessions.get(layout.id) ?? 0,
                 email: slot?.email ?? undefined,
@@ -1569,6 +1619,8 @@ export class AntigravityRuntime {
         const slot = this.slots.get(accountId);
         if (slot === undefined)
             return true;
+        if (slot.relogin !== undefined)
+            return false;
         if (slotDisablesModel(slot, model)) {
             return false;
         }
@@ -2046,6 +2098,10 @@ export class AntigravityRuntime {
             conv = await this.acquireConversation(key, purpose, options.sessionId);
             conv.lastUsed = Date.now();
             for (;;) {
+                if (options.signal?.aborted) {
+                    yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
+                    return;
+                }
                 const now = Date.now();
                 const liveByAccount = new Map();
                 for (const c of this.conversations.values()) {
@@ -2083,6 +2139,15 @@ export class AntigravityRuntime {
                     return;
                 }
                 catch (error) {
+                    if (error instanceof InterruptedNativeAction) {
+                        const retry = await this.recordPostEmitFailure(conv, slot, options.model, family, cooldownKey, attempted, error.failure);
+                        // Preserve a terminal quota diagnostic when the pool cannot retry anyway.
+                        const terminalQuota = retry === undefined && failureCode(error.failure) === 'QUOTA';
+                        throw LlmError.fromFailure({
+                            code: terminalQuota ? 'QUOTA' : 'NATIVE_ACTION_UNCERTAIN',
+                            message: `Antigravity (${layout.id}, ${options.model}): ${error.message} 原生工具可能已执行，为避免重复操作，未自动重放。请核对执行结果后说明从哪里继续，系统将重新选择可用账号。`,
+                        });
+                    }
                     if (emitted) {
                         // Chunks were already delivered to the caller so we cannot replay this step
                         // inline, but we still record the account failure and release stickiness.
@@ -2124,6 +2189,14 @@ export class AntigravityRuntime {
                         continue;
                     }
                     const code = failureCode(error);
+                    if (code === 'AUTH') {
+                        slot.relogin = { message: error instanceof Error ? error.message : String(error), at: Date.now() };
+                        await this.failover(conv, slot, options.model, attempted, {
+                            log: `antigravity-acp: account "${layout.id}" needs sign-in; checking other accounts`,
+                            reason: 'The account serving this conversation requires signing in again.',
+                        });
+                        continue;
+                    }
                     if (code === 'RATE_LIMIT') {
                         // Upstream overload, not an exhausted window: cool the account for
                         // the stated delay and fail over when someone else can serve the
@@ -2207,6 +2280,14 @@ export class AntigravityRuntime {
             return failoverRetry(message);
         }
         const code = failureCode(error);
+        if (code === 'AUTH') {
+            const message = error instanceof Error ? error.message : String(error);
+            slot.relogin = { message, at: Date.now() };
+            this.dropTurn(conv, 'The account serving this conversation requires signing in again.');
+            await this.resetSession(conv);
+            conv.accountId = undefined;
+            return failoverRetry(message);
+        }
         if (code === 'RATE_LIMIT') {
             if (!this.hasAnotherAccount(slot.layout.id, attempted, model))
                 return undefined;
@@ -2604,6 +2685,11 @@ export class AntigravityRuntime {
             if (toolDelta.length > 0)
                 blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` });
         }
+        if (options.signal?.aborted) {
+            await this.resetSession(conv);
+            yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } };
+            return;
+        }
         const nextKnownIds = messageIds(preparedMessages);
         conv.reportedToolCalls.clear();
         conv.turn = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled);
@@ -2798,6 +2884,9 @@ export class AntigravityRuntime {
             const first = this.slots.get(entitledEnabled[0].id).verification;
             return mapError(new Error(first.message));
         }
+        if (entitledEnabled.length > 0 && entitledEnabled.every(layout => this.slots.get(layout.id)?.relogin !== undefined)) {
+            return new LlmError(labeled('AUTH', `Sign in again in Settings → Antigravity: ${entitledEnabled.map(row => row.id).join(', ')}.`), 'AUTH');
+        }
         let retryAfterMs;
         const rows = this.pool.list().map((layout) => {
             const failed = attempted.has(layout.id) ? ' (failed this step)' : '';
@@ -2807,6 +2896,8 @@ export class AntigravityRuntime {
                 return `${layout.id} not entitled to ${model}${failed}`;
             }
             const { remaining, familyRemaining, argonRemaining } = cooldownOf(layout.id);
+            if (this.slots.get(layout.id)?.relogin !== undefined)
+                return `${layout.id} needs sign-in${failed}`;
             if (this.slots.get(layout.id)?.verification !== undefined && remaining <= 0) {
                 return `${layout.id} needs Google account verification${failed}`;
             }
@@ -3181,6 +3272,7 @@ export class AntigravityRuntime {
             hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
             warn: message => this.host.log.warn(message),
             onNativeBuiltinRejected: denial => conv.turn?.noteNativeDenial(denial),
+            onNativeActionAllowed: id => conv.turn?.nativeActions.add(id),
             onMcpRejected: denial => conv.turn?.noteMcpDenial(denial),
         });
     }
@@ -3586,6 +3678,10 @@ export class AntigravityRuntime {
                 await Promise.race([conv.promptSettled, delay(3_000)]);
                 throw error;
             }
+            const failure = mapError(error);
+            const code = failureCode(failure);
+            const unsafe = conv.engineMode === 'native' && (code === 'QUOTA' || code === 'RATE_LIMIT' || code === 'AUTH')
+                && nativeActionUnconfirmed(conv, turn, options.messages);
             this.clearSteerState(conv, 'The active step failed.');
             conv.backgroundSubagentActive = false;
             conv.reportedToolCalls.clear();
@@ -3593,7 +3689,9 @@ export class AntigravityRuntime {
                 conv.turn = undefined;
             conv.dirty = true;
             this.sessions.forget(conv.dshSessionId);
-            throw mapError(error);
+            if (unsafe)
+                throw new InterruptedNativeAction(failure);
+            throw failure;
         }
         if (finishKind === 'tool-calls') {
             conv.knownIds = ctx.nextKnownIds;
@@ -3995,6 +4093,7 @@ export class AntigravityRuntime {
         return slot !== undefined
             && slot.layout.enabled
             && slot.verification === undefined
+            && slot.relogin === undefined
             && typeof slot.email === 'string'
             && slot.email.length > 0;
     }
@@ -4505,7 +4604,7 @@ function isUnknownModelFailure(error) {
     return error?.code === 'UNKNOWN_MODEL';
 }
 function isQuotaFailure(error) {
-    const code = error?.code;
+    const code = failureCode(error);
     if (code === 'QUOTA' || code === 'RATE_LIMIT')
         return true;
     const message = error instanceof Error ? error.message : String(error);
@@ -4811,10 +4910,10 @@ export function mapError(error) {
     if (/VALIDATION_REQUIRED|verify your account/i.test(message)) {
         return new LlmError(`${message} Open Settings → Antigravity and use "Verify" on the account card to finish Google account verification.`, 'AUTH', { cause: error });
     }
-    if (/authentication required|not logged in|unauthenticated|sign in/i.test(message)) {
+    if (/authentication required|not (?:signed|logged) in|unauthenticated|sign in|\binvalid_grant\b|\bSUBSCRIPTION_REQUIRED\b|you do not have a valid license of this product/i.test(message)) {
         return new LlmError(labeled('AUTH', message), 'AUTH', { cause: error });
     }
-    if (/quota|resource.?exhausted|limit reached|exceeded your/i.test(message))
+    if (isModelCapacityFailure(message) || /quota|resource.?exhausted|limit reached|exceeded your/i.test(message))
         return new LlmError(labeled('QUOTA', message), 'QUOTA', { cause: error });
     if (/rate.?limit|429|too many requests|overloaded|capacity/i.test(message))
         return new LlmError(labeled('RATE_LIMIT', message), 'RATE_LIMIT', { cause: error });

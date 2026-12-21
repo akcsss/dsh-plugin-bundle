@@ -167,6 +167,21 @@ const EXECUTE_BUILTIN_TOOLS = new Set([
     'manage_task',
     'send_command_input',
 ]);
+/**
+ * @param call - structured report or native permission request, never a display title.
+ * @returns whether a fresh ACP session could repeat an action missing from DSH history.
+ */
+export function nativeReplayRisk(call) {
+    if (call.conflict)
+        return true;
+    if (call.serverName === MCP_SERVER_NAME)
+        return false;
+    if (call.kind === 'edit' || call.kind === 'delete' || call.kind === 'move' || call.kind === 'execute')
+        return true;
+    if (call.name !== undefined)
+        return !READ_ONLY_BUILTIN_TOOLS.has(call.name);
+    return call.kind !== 'read' && call.kind !== 'search' && call.kind !== 'think';
+}
 function normalizeFsPath(rawPath, baseCwd, hops = 0) {
     if (hops > 16)
         return undefined;
@@ -380,7 +395,14 @@ export function answerPermission(state, request, port) {
             || (request.toolCall?.name ?? reported?.name ?? '').startsWith('mcp_')
             || (request.toolCall?.title ?? reported?.title ?? '').startsWith('mcp_');
         if (!isProbe && !isMcp) {
-            return answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected);
+            const decision = answerNativeBuiltinPermission(state, request, reported, pick, reject, port.onNativeBuiltinRejected);
+            // A permission request may be the only report before the process fails.
+            if (decision.outcome === 'selected' && request.options.some(o => o.optionId === decision.optionId && o.kind === 'allow_once')) {
+                const action = { ...reported, ...request.toolCall };
+                if (nativeReplayRisk(action))
+                    port.onNativeActionAllowed?.(toolCallId);
+            }
+            return decision;
         }
     }
     if (reported === undefined) {

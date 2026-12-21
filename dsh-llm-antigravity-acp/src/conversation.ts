@@ -44,6 +44,11 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute'
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED'
+// agy 1.6 may omit both the HTTP code and the warning sign. Its conditional
+// license reminder is part of the quota notice, not a sign-in failure.
+const CAPACITY_HEAD = 'you have exhausted your capacity on this model'
+const CAPACITY_NOTICE = `${CAPACITY_HEAD}. if you believe this is an error, please confirm that there is a valid license associated with your account.`
+const AUTH_NOTICE_HEADS = ['unauthenticated', 'authentication required', 'not logged in', 'not signed in', 'invalid_grant', 'validation_required']
 /**
  * Quota notices agy streams behind a warning mark. Each entry is a complete
  * opening; a shorter buffer that is still a prefix of one of them is held.
@@ -77,7 +82,15 @@ export type AgentNoticeVerdict =
   | { kind: 'emit' }
   | { kind: 'hold' }
   | { kind: 'drop' }
-  | { kind: 'error'; code: 'TRANSPORT' | 'RATE_LIMIT' | 'QUOTA'; message: string }
+  | { kind: 'error'; code: 'TRANSPORT' | 'RATE_LIMIT' | 'QUOTA' | 'AUTH'; message: string }
+
+/**
+ * @param message - provider error, possibly wrapped in an RPC or HTTP diagnostic.
+ * @returns whether the provider named the account's model capacity, not server load.
+ */
+export function isModelCapacityFailure(message: string): boolean {
+  return message.toLowerCase().includes(CAPACITY_HEAD)
+}
 
 /** Collapse agy's warning mark and line breaks so the notice can be recognized across chunks. */
 function noticeText(raw: string): string {
@@ -116,6 +129,40 @@ function classifyMarkedQuota(raw: string, exhaustedBody: string, final: boolean)
   if (phrase === 'prefix') return !final && !lineEnded ? { kind: 'hold' } : undefined
   if (!final && !lineEnded) return { kind: 'hold' }
   return { kind: 'error', code: 'QUOTA', message: line.trim() }
+}
+
+/** Only a standalone notice may change accounts; a quoted error in an answer is text. */
+function classifyCapacity(raw: string, text: string, final: boolean): AgentNoticeVerdict | undefined {
+  const marked = raw.trimStart().startsWith('⚠')
+  const short = `${CAPACITY_HEAD}.`
+  let complete = text === CAPACITY_NOTICE || text === short || text === CAPACITY_HEAD
+  if (!CAPACITY_NOTICE.startsWith(text)) {
+    if (!text.startsWith(short)) return undefined
+    const base = text.startsWith(CAPACITY_NOTICE) ? CAPACITY_NOTICE : short
+    const tail = text.slice(base.length).trimStart()
+    if (!final && 'resets'.startsWith(tail)) return { kind: 'hold' }
+    if (!/^resets?\b/.test(tail)) return undefined
+    complete = true
+  }
+  if (complete && (final || (marked && raw.endsWith('\n')))) {
+    return { kind: 'error', code: 'QUOTA', message: raw.trim().replace(/^⚠\s*(?:Error:\s*)?/i, '') }
+  }
+  if (!final) return { kind: 'hold' }
+  return undefined
+}
+
+/** Match only warning-prefixed ACP status codes or standalone sign-in prompts. */
+function classifyMarkedAuth(raw: string, body: string, final: boolean): AgentNoticeVerdict | undefined {
+  const text = body.toLowerCase()
+  for (const head of AUTH_NOTICE_HEADS) {
+    if (!final && head.startsWith(text) && !warningLineEnded(raw)) return { kind: 'hold' }
+    if (!text.startsWith(head)) continue
+    const tail = text.slice(head.length).trimStart()
+    if (tail !== '' && tail !== '.' && !tail.startsWith(':') && !tail.startsWith('(')) continue
+    if (!final && !warningLineEnded(raw)) return { kind: 'hold' }
+    return { kind: 'error', code: 'AUTH', message: body }
+  }
+  return undefined
 }
 
 /**
@@ -198,7 +245,7 @@ export function classifyAgentNotice(raw: string, final = false): AgentNoticeVerd
     const lineEnded = /\n/.test(normalized.slice(normalized.search(/RESOURCE_EXHAUSTED/i)))
     if (!final && !lineEnded) return { kind: 'hold' }
     const message = (exhaustedBody.split('\n')[0] ?? exhaustedBody).trim()
-    const code = QUOTA_WINDOW_SEMANTIC.test(exhaustedBody) ? 'QUOTA' : 'RATE_LIMIT'
+    const code = QUOTA_WINDOW_SEMANTIC.test(exhaustedBody) || isModelCapacityFailure(message) ? 'QUOTA' : 'RATE_LIMIT'
     return { kind: 'error', code, message }
   }
   if (!final && normalized.includes('⚠') && exhaustedBody.length > 0 && RESOURCE_EXHAUSTED_PREFIX.startsWith(exhaustedBody.toUpperCase())) {
@@ -209,8 +256,16 @@ export function classifyAgentNotice(raw: string, final = false): AgentNoticeVerd
   if (!final && (WARNING_PREFIX.test(normalized) || AGENT_RETRY_PREFIX.test(normalized.trim()))) {
     return { kind: 'hold' }
   }
+  if (normalized.trimStart().startsWith('⚠') && exhaustedBody.length > 0) {
+    const auth = classifyMarkedAuth(normalized, exhaustedBody, final)
+    if (auth !== undefined) return auth
+  }
   const text = noticeText(normalized)
   if (text.length === 0) return { kind: 'emit' }
+  if (text.startsWith('y')) {
+    const capacity = classifyCapacity(normalized, text, final)
+    if (capacity !== undefined) return capacity
+  }
   const network = matchTerminalNotice(normalized, text, NETWORK_ISSUE_HEAD, 'TRANSPORT', NETWORK_ISSUE_MESSAGE, final)
   if (network !== undefined) return network
   const traffic = matchTerminalNotice(normalized, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final)
@@ -418,6 +473,10 @@ export class AcpTurn {
   retryNotices = 0
   /** Terminal transport or overload failure reported as message text by agy. */
   agentFailure: LlmError | undefined
+  /** Native actions authorized by ACP, including permission-only calls. */
+  readonly nativeActions = new Set<string>()
+  /** ACP-confirmed mirror completions, excluding synthetic completions on prompt end. */
+  readonly completedMirrors = new Map<string, string>()
   /** Message text that may still be the start of an agy status notice. */
   private noticeHold = ''
   /** Model calls inside this turn whose usage was already emitted per-step from SQLite. */
@@ -574,6 +633,8 @@ export class AcpTurn {
    * @param previous - the turn handing off to this turn.
    */
   inheritNativeStateFrom(previous: AcpTurn): void {
+    for (const id of previous.nativeActions) this.nativeActions.add(id)
+    for (const [id, mirrorId] of previous.completedMirrors) this.completedMirrors.set(id, mirrorId)
     this.inFlightNativeTools.clear()
     for (const id of previous.inFlightNativeTools) this.inFlightNativeTools.add(id)
     for (const id of previous.mcpToolCallIds) this.mcpToolCallIds.add(id)
@@ -746,6 +807,7 @@ export class AcpTurn {
         }
         const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId)
         if (existingMirror !== undefined) {
+          if (status === 'completed' && !existingMirror.settled) this.completedMirrors.set(update.toolCallId, existingMirror.id)
           this.resolveMirrorCall(existingMirror, {
             tool: existingMirror.tool,
             status,
@@ -811,7 +873,9 @@ export class AcpTurn {
    * @param text - one streamed message chunk.
    */
   private consumeMessage(text: string): void {
-    if (this.noticeHold.length === 0 && this.agentFailure !== undefined && text.trim().length === 0) {
+    // A standalone newline before ⚠ must not commit an otherwise empty attempt.
+    if (text.trim().length === 0 && this.noticeHold.trim().length === 0) {
+      if (this.agentFailure === undefined) this.noticeHold += text
       return
     }
     const combined = this.noticeHold + text
@@ -1179,7 +1243,10 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
       return
     }
-    if (turn.events.peek()?.kind !== 'text') {
+    // onUpdate/park flush at the producer boundary. A queued thought may predate
+    // a partial warning already in noticeHold; only a terminal event closes it here.
+    const nextKind = turn.events.peek()?.kind
+    if (nextKind === 'done' || nextKind === 'error') {
       const held = turn.recoverNoticeHold()
       if (held.length > 0) {
         if (holdZeroThought && !sawStepThought && !emittedVisibleText) {

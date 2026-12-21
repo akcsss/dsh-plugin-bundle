@@ -49,6 +49,8 @@ export interface AccountSlot {
   disabledModels: string[] | undefined
   /** Pending Google account verification (Cloud Code 403 `VALIDATION_REQUIRED`), if any. */
   verification?: { message: string; url: string | undefined; at: number } | undefined
+  /** A failed prompt invalidates any positive quota read already in flight. */
+  relogin?: { message: string; at: number; notSignedIn?: true } | undefined
   /** Tokens reported for this account since the provider process started. */
   usage: { inputTokens: number; outputTokens: number; totalTokens: number }
 }

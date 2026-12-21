@@ -189,6 +189,8 @@ export interface AccountStatus {
   subscriptionName?: string
   /** Google asks the owner to verify this account before it serves again. */
   verificationRequired?: boolean
+  /** The account's ACP authentication failed and needs a fresh check or login. */
+  reloginRequired?: boolean
   /** Browser link that clears the verification, when upstream gave one. */
   verificationUrl?: string
   /** Upstream wording of the verification demand. */

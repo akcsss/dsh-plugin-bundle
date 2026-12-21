@@ -26,7 +26,7 @@ import {
 } from './accounts.ts'
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort, type AvailableModel, type CatalogModel } from './catalog.ts'
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS, type AccountProfile, type Config, type DegradeAction, type Effort, type EngineMode, type QuotaSource } from './config.ts'
-import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
+import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isModelCapacityFailure, isReanswerFailure, pumpStep, relayNotice, type NativePermissionDenial, type ParkedCall } from './conversation.ts'
 import { readSubscriptionPlan, VerificationRequiredError, type CloudCodeTransport } from './cloudcode.ts'
 import { COMPACT_ENV, ContextProbe, officialWindow } from './context-window.ts'
 import { loginFiles } from './credential-files.ts'
@@ -51,7 +51,7 @@ import { SessionStore } from './session-store.ts'
 import { newSlot, rebaseSlot, slotDeniesModel, slotDisablesModel, type AccountSlot } from './slots.ts'
 import {
   answerPermission as decidePermission, boundBridgeContent, consumeToolDelta, filterToolsForEngineMode,
-  MAX_EAGER_BRIDGE_TOOL_BYTES, resolveActiveToolSchemas, toBridgeTools,
+  MAX_EAGER_BRIDGE_TOOL_BYTES, nativeReplayRisk, resolveActiveToolSchemas, toBridgeTools,
 } from './tool-bridge.ts'
 import {
   hasGenMetadata, isGemini4Flagship, peekMaxGenMetadataIdx, peekMaxModelStepIdx,
@@ -82,6 +82,31 @@ const SWEEP_INTERVAL_MS = 15_000
 const LOW_MEMORY_BYTES = 1.5 * 1024 * 1024 * 1024
 const LOW_MEMORY_IDLE_TTL_MS = 60_000
 const WARMUP_ACP_CONCURRENCY = 3
+
+/** Preserve the original failure for scheduling while forbidding automatic replay. */
+class InterruptedNativeAction extends Error {
+  constructor(readonly failure: Error) {
+    super(failure.message, { cause: failure })
+  }
+}
+
+/** A mirror counts only after both ACP completion and a successful DSH tool result. */
+function nativeActionUnconfirmed(conv: Conversation, turn: AcpTurn, messages: readonly RequestMessage[]): boolean {
+  const actions = new Set(turn.nativeActions)
+  for (const [id, call] of conv.reportedToolCalls) {
+    if (nativeReplayRisk(call)) actions.add(id)
+  }
+  if (actions.size === 0) return false
+  const recorded = new Set<string>()
+  for (const message of messages) {
+    if (message.role === 'tool' && !message.isError) recorded.add(message.toolCallId)
+  }
+  for (const id of actions) {
+    const mirrorId = turn.completedMirrors.get(id)
+    if (mirrorId === undefined || !recorded.has(mirrorId)) return true
+  }
+  return false
+}
 
 function availableMemoryBytes(): number {
   // On macOS and Linux, `os.freemem()` excludes reclaimable page cache; prefer
@@ -719,6 +744,7 @@ export class AntigravityRuntime implements AccountAdmin {
     slot.subscriptionTier = undefined
     slot.subscriptionName = undefined
     slot.verification = undefined
+    slot.relogin = undefined
     slot.availableModels = undefined
     slot.catalogObserved = false
     slot.effortsByModel = undefined
@@ -924,11 +950,15 @@ export class AntigravityRuntime implements AccountAdmin {
         slot.preflight = undefined
         if (this.clearSlotAuthState(slot)) this.notifyModelsChanged()
       }
+      if (email && slot.relogin?.notSignedIn && !slot.email) slot.relogin = undefined
       slot.email = email
       if (email === undefined || email.length === 0) {
         slot.verification = undefined
+      } else if (slot.relogin !== undefined) {
+        return
       } else if (this.quotaSource() === 'cloudcode') {
         const snap = await this.quota.readFor(slot.layout.id, accountEnv(slot.layout), false, slot.layout).catch(() => undefined)
+        if (slot.relogin !== undefined || this.slots.get(slot.layout.id) !== slot) return
         if (!this.disposed && snap !== undefined) noteVerification(slot, snap)
         if (!this.disposed && snap !== undefined && snap.status === 'ok') {
           this.applyQuotaToSlot(slot, snap)
@@ -1127,11 +1157,21 @@ export class AntigravityRuntime implements AccountAdmin {
           : 'No enabled Antigravity account is configured.',
       }
     }
+    const prior = slot.relogin
+    if (prior && !force) {
+      return {
+        status: 'error', updatedAt: new Date(prior.at).toISOString(), groups: [], error: prior.message,
+        ...(prior.notSignedIn ? { notSignedIn: true } : {}),
+      }
+    }
     const effectiveForce = force || this.hasElapsedExhaustedBucket(id, Date.now())
     const snapshot = await this.quota.readFor(id, accountEnv(slot.layout), effectiveForce, slot.layout)
+    if (this.disposed || this.slots.get(id) !== slot || prior !== slot.relogin) return snapshot
+    if (snapshot.status === 'ok') slot.relogin = undefined
     noteVerification(slot, snapshot)
     if (snapshot.notSignedIn === true) {
       const catalogChanged = this.clearSlotAuthState(slot)
+      slot.relogin = { message: snapshot.error ?? 'Sign in to Antigravity again.', at: Date.now(), notSignedIn: true }
       this.emailRefreshAt = 0
       if (catalogChanged) this.notifyModelsChanged()
     } else if (slot.subscriptionTier === undefined) {
@@ -1324,7 +1364,8 @@ export class AntigravityRuntime implements AccountAdmin {
         homeDir: layout.homeDir,
         geminiDir: layout.geminiDir,
         state: slot?.state ?? 'idle',
-        error: slot?.error ?? undefined,
+        error: slot?.relogin?.message ?? slot?.error ?? undefined,
+        ...(slot?.relogin !== undefined ? { reloginRequired: true } : {}),
         cooldowns: this.pool.cooldowns(layout.id),
         sessions: sessions.get(layout.id) ?? 0,
         email: slot?.email ?? undefined,
@@ -1693,6 +1734,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (/argon/i.test(model) && this.pool.cooldownMs(accountId, 'argon', now) > 0) return false
     const slot = this.slots.get(accountId)
     if (slot === undefined) return true
+    if (slot.relogin !== undefined) return false
     if (slotDisablesModel(slot, model)) {
       return false
     }
@@ -2213,6 +2255,10 @@ export class AntigravityRuntime implements AccountAdmin {
       conv = await this.acquireConversation(key, purpose, options.sessionId)
       conv.lastUsed = Date.now()
       for (;;) {
+        if (options.signal?.aborted) {
+          yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } }
+          return
+        }
         const now = Date.now()
         const liveByAccount = new Map<string, number>()
         for (const c of this.conversations.values()) {
@@ -2253,6 +2299,15 @@ export class AntigravityRuntime implements AccountAdmin {
           }
           return
         } catch (error) {
+          if (error instanceof InterruptedNativeAction) {
+            const retry = await this.recordPostEmitFailure(conv, slot, options.model, family, cooldownKey, attempted, error.failure)
+            // Preserve a terminal quota diagnostic when the pool cannot retry anyway.
+            const terminalQuota = retry === undefined && failureCode(error.failure) === 'QUOTA'
+            throw LlmError.fromFailure({
+              code: terminalQuota ? 'QUOTA' : 'NATIVE_ACTION_UNCERTAIN',
+              message: `Antigravity (${layout.id}, ${options.model}): ${error.message} 原生工具可能已执行，为避免重复操作，未自动重放。请核对执行结果后说明从哪里继续，系统将重新选择可用账号。`,
+            })
+          }
           if (emitted) {
             // Chunks were already delivered to the caller so we cannot replay this step
             // inline, but we still record the account failure and release stickiness.
@@ -2291,6 +2346,14 @@ export class AntigravityRuntime implements AccountAdmin {
             continue
           }
           const code = failureCode(error)
+          if (code === 'AUTH') {
+            slot.relogin = { message: error instanceof Error ? error.message : String(error), at: Date.now() }
+            await this.failover(conv, slot, options.model, attempted, {
+              log: `antigravity-acp: account "${layout.id}" needs sign-in; checking other accounts`,
+              reason: 'The account serving this conversation requires signing in again.',
+            })
+            continue
+          }
           if (code === 'RATE_LIMIT') {
             // Upstream overload, not an exhausted window: cool the account for
             // the stated delay and fail over when someone else can serve the
@@ -2378,6 +2441,14 @@ export class AntigravityRuntime implements AccountAdmin {
       return failoverRetry(message)
     }
     const code = failureCode(error)
+    if (code === 'AUTH') {
+      const message = error instanceof Error ? error.message : String(error)
+      slot.relogin = { message, at: Date.now() }
+      this.dropTurn(conv, 'The account serving this conversation requires signing in again.')
+      await this.resetSession(conv)
+      conv.accountId = undefined
+      return failoverRetry(message)
+    }
     if (code === 'RATE_LIMIT') {
       if (!this.hasAnotherAccount(slot.layout.id, attempted, model)) return undefined
       const message = error instanceof Error ? error.message : String(error)
@@ -2781,6 +2852,11 @@ export class AntigravityRuntime implements AccountAdmin {
       const toolDelta = consumeToolDelta(conv, tools)
       if (toolDelta.length > 0) blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
     }
+    if (options.signal?.aborted) {
+      await this.resetSession(conv)
+      yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } }
+      return
+    }
     const nextKnownIds = messageIds(preparedMessages)
     conv.reportedToolCalls.clear()
     conv.turn = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled)
@@ -3008,6 +3084,9 @@ export class AntigravityRuntime implements AccountAdmin {
       const first = this.slots.get(entitledEnabled[0]!.id)!.verification!
       return mapError(new Error(first.message))
     }
+    if (entitledEnabled.length > 0 && entitledEnabled.every(layout => this.slots.get(layout.id)?.relogin !== undefined)) {
+      return new LlmError(labeled('AUTH', `Sign in again in Settings → Antigravity: ${entitledEnabled.map(row => row.id).join(', ')}.`), 'AUTH')
+    }
     let retryAfterMs: number | undefined
     const rows = this.pool.list().map((layout) => {
       const failed = attempted.has(layout.id) ? ' (failed this step)' : ''
@@ -3016,6 +3095,7 @@ export class AntigravityRuntime implements AccountAdmin {
         return `${layout.id} not entitled to ${model}${failed}`
       }
       const { remaining, familyRemaining, argonRemaining } = cooldownOf(layout.id)
+      if (this.slots.get(layout.id)?.relogin !== undefined) return `${layout.id} needs sign-in${failed}`
       if (this.slots.get(layout.id)?.verification !== undefined && remaining <= 0) {
         return `${layout.id} needs Google account verification${failed}`
       }
@@ -3403,6 +3483,7 @@ export class AntigravityRuntime implements AccountAdmin {
       hasHandshake: tenantKey => this.bridge.hasHandshake(tenantKey),
       warn: message => this.host.log.warn(message),
       onNativeBuiltinRejected: denial => conv.turn?.noteNativeDenial(denial),
+      onNativeActionAllowed: id => conv.turn?.nativeActions.add(id),
       onMcpRejected: denial => conv.turn?.noteMcpDenial(denial),
     })
   }
@@ -3842,13 +3923,18 @@ export class AntigravityRuntime implements AccountAdmin {
         await Promise.race([conv.promptSettled, delay(3_000)])
         throw error
       }
+      const failure = mapError(error)
+      const code = failureCode(failure)
+      const unsafe = conv.engineMode === 'native' && (code === 'QUOTA' || code === 'RATE_LIMIT' || code === 'AUTH')
+        && nativeActionUnconfirmed(conv, turn, options.messages)
       this.clearSteerState(conv, 'The active step failed.')
       conv.backgroundSubagentActive = false
       conv.reportedToolCalls.clear()
       if (conv.turn === turn) conv.turn = undefined
       conv.dirty = true
       this.sessions.forget(conv.dshSessionId)
-      throw mapError(error)
+      if (unsafe) throw new InterruptedNativeAction(failure)
+      throw failure
     }
     if (finishKind === 'tool-calls') {
       conv.knownIds = ctx.nextKnownIds
@@ -4256,6 +4342,7 @@ export class AntigravityRuntime implements AccountAdmin {
     return slot !== undefined
       && slot.layout.enabled
       && slot.verification === undefined
+      && slot.relogin === undefined
       && typeof slot.email === 'string'
       && slot.email.length > 0
   }
@@ -4738,7 +4825,7 @@ function isUnknownModelFailure(error: unknown): boolean {
 }
 
 function isQuotaFailure(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code
+  const code = failureCode(error)
   if (code === 'QUOTA' || code === 'RATE_LIMIT') return true
   const message = error instanceof Error ? error.message : String(error)
   return /quota|resource.?exhausted|limit reached|exceeded your|rate.?limit|429|too many requests/i.test(message)
@@ -5036,10 +5123,10 @@ export function mapError(error: unknown): Error {
   if (/VALIDATION_REQUIRED|verify your account/i.test(message)) {
     return new LlmError(`${message} Open Settings → Antigravity and use "Verify" on the account card to finish Google account verification.`, 'AUTH', { cause: error })
   }
-  if (/authentication required|not logged in|unauthenticated|sign in/i.test(message)) {
+  if (/authentication required|not (?:signed|logged) in|unauthenticated|sign in|\binvalid_grant\b|\bSUBSCRIPTION_REQUIRED\b|you do not have a valid license of this product/i.test(message)) {
     return new LlmError(labeled('AUTH', message), 'AUTH', { cause: error })
   }
-  if (/quota|resource.?exhausted|limit reached|exceeded your/i.test(message)) return new LlmError(labeled('QUOTA', message), 'QUOTA', { cause: error })
+  if (isModelCapacityFailure(message) || /quota|resource.?exhausted|limit reached|exceeded your/i.test(message)) return new LlmError(labeled('QUOTA', message), 'QUOTA', { cause: error })
   if (/rate.?limit|429|too many requests|overloaded|capacity/i.test(message)) return new LlmError(labeled('RATE_LIMIT', message), 'RATE_LIMIT', { cause: error })
   if (/context|too long|token limit|maximum.*tokens/i.test(message)) return new LlmError(labeled('CONTEXT_WINDOW_EXCEEDED', message), 'CONTEXT_WINDOW_EXCEEDED', { cause: error })
   if (/timeout|timed out|deadline/i.test(message)) return new LlmError(labeled('TIMEOUT', message), 'TIMEOUT', { cause: error })

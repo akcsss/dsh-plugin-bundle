@@ -2,6 +2,8 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
+**0.4.9**：修复 `agy` 将模型额度耗尽和登录过期提示作为普通回复发出时不切号的问题。换号时保留已有的 DSH 工具结果；原生命令缺少确认记录时暂停，避免自动重复操作。
+
 **0.4.8**：新增 Google 企业版与团队版套餐识别及专属徽标标注（覆盖 `Gemini Teams Standard` / `Gemini Teams Premium`、`Workspace Pay-As-You-Go`、`Google AI Ultra for Business`、`Gemini Enterprise Standard / Plus / Ultra / PAYG / EDU` 及 Google Workspace 各版本），自动修正旧缓存将 `Gemini Teams Premium` 误标为 `PRO` 的问题；适配企业/团队套餐无个人 5h/周进度条的配额展示与 `-paygo-disabled` 模型权限解析。
 
 **0.4.7**：修复 [Windows 本机额度误报未登录](https://github.com/lili-luo/dsh-plugin-bundle/issues/26) 和 [Android/Termux 新建会话失败](https://github.com/lili-luo/dsh-plugin-bundle/issues/27)，兼容 `agy` 统一登录。Windows 用户无需导出凭据；Android 请使用 `agy` 1.5.26 或更高版本。
@@ -121,7 +123,10 @@ Android/Termux、无桌面 Linux 和其他文件存储环境支持旧登录与�
 | 登录 | 设置页点「登录」后插件以该账号沙箱启动 `agy acp --login`，把授权 URL 显示在面板里；浏览器授权后把授权码粘回面板即可完成，登录态由 `agy` 自己写入该账号钥匙串。面板里的**授权链接**和**终端命令**各自带一个复制按钮（复制成功后按钮转为绿色对勾），终端命令可作为兜底手动执行 |
 | 账号来源 | `accounts` 列表就是账号的唯一来源：列表里带 `system: true` 的条目即「本机」账号（默认 id `default`），直接复用这台机器现有的登录与钥匙串，并始终启用；列表里没有这一条，就表示本机账号已被移除。其余账号同样由 `accounts` 声明 |
 | 调度 | 额度感知双窗口轮询 + 会话粘性：同时识别每周与 5 小时窗口剩余比例；任一活跃窗口低于 `quotaSwitchThreshold`（默认 `5%`）且池内存在更充裕账号时，主动解绑粘性并轮询切到健康账号（所有账号均低于保留阈值但未归零时仍回退继续服务）；同优先级内按活跃会话数与剩余额度加权轮询，配额耗尽按**模型族**独立冷却并由后台定时轮询各已登录账号额度（低余量账号自动缩短刷新间隔，窗口重置到期后立即复查并解除冷却） |
-| 切换 | 尚未吐出内容时直接在同一步换号并按 DSH 历史重建会话续跑；若 `agy` 在流式正文通道下发 `⚠ Individual quota reached… Resets in …` 等额度耗尽提示，插件在零泄漏拦截后按报文里的精确重置时间冷却并切号。即使 XHigh 思考流或内置工具摘要已先吐出才触发额度/限流失败，插件也会立即冷却原账号、解除会话粘性，并在存在其他健康账号时返回快速可重试错误，由 `dsh-llm-retry` 立刻在健康账号上重跑该步。瞬时限流只冷却上游给出的等待时长或 60 秒，没有其他账号能接时保持账号可用并把原始错误与 retry-after 交给 `dsh-llm-retry` 重试；当启用 `quotaSource: cloudcode` 或对话触发上游要求 Google 账号验证（403 `VALIDATION_REQUIRED` / `Verify your account`）时标记该账号待验证并切换至其他可用账号，全部可用账号均待验证时以 `AUTH` 报错并提示前往设置页验证，完成验证后下次对话或点击「已验证，重新检查」即可恢复；降级线路的自动重答交给请求重试层处理，账号保持可用、不换号。所有账号都不可用时，报错逐个列出原因（未开通该模型、待 Google 验证、剩余冷却时间与触发冷却的原始错误、已停用），并携带最短剩余冷却作为 retry-after，冷却超过 10 秒时 DSH 直接结束重试 |
+| 切换 | 未输出时直接在同一步换号并按 DSH 历史重建会话。已输出思考或只读工具摘要时，存在可用备选则请求 `dsh-llm-retry` 在 100 毫秒后换号重试。取消后不再向备用账号发新请求。降级线路重答不冷却、不换号。全池冷却时报告各账号原因和最短等待时间 |
+| 额度 | 识别 `Individual quota reached` 和 `You have exhausted your capacity on this model`，后者附带的许可核对提示不代表登录失效。按上游重置时间冷却，未提供时先冷却 10 分钟并请求刷新额度。瞬时限流有备选时按上游等待时间或 60 秒冷却，没有备选时交给 DSH 重试 |
+| 鉴权 | `UNAUTHENTICATED`、`invalid_grant` 等登录错误暂停该账号，重新登录或主动复查成功后恢复。Google 要求验证（403 `VALIDATION_REQUIRED`）时切至其他可用账号，全部待验证时提示前往设置页验证，验证后下次对话或点击「已验证，重新检查」即可恢复 |
+| 原生操作 | 已收到 ACP 完成通知且 DSH 记录了对应工具结果时，可携带结果继续。若原生命令、写入等可能已执行但结果未确认，额度、限流或登录失败时暂停并提示核对，不自动重放该步。有备选账号时返回 `NATIVE_ACTION_UNCERTAIN`，全池耗尽时保留 `QUOTA`。请核对执行结果并在下一条消息说明从哪里继续 |
 | 内存 | 只有正在服务的账号持有 `agy acp` 前置进程，其余账号空闲后由回收器停掉（同一 `idleSessionTtlMs` 窗口），因此账号数不线性增加常驻内存 |
 | 额度归属 | 药丸不再回答「上一个跑过的是谁」，而是按当前模型走调度器同一套规则（优先级/权重/会话粘性/账号自报目录/冷却）选出服务账号，只读该账号的窗口；账号自报目录里没有该模型时判为未开通，绝不拿同账号另一模型族的百分比顶替 |
 
