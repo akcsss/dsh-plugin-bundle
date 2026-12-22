@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
-import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_AFTER_MS, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../lib/runtime.js'
+import { acpClientVersion, AntigravityRuntime, compactBridgeTool, DEFAULT_RELAY_AFTER_MS, mapError, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../lib/runtime.js'
+import { JsonRpcRemoteError } from '../lib/jsonrpc.js'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { COMPACT_ENV, ContextProbe, compactTokens, officialWindow, supportsAcpCompact } from '../lib/context-window.js'
 import { Config } from '../lib/config.js'
@@ -19,7 +20,7 @@ import { EMPTY_INPUT_CONTINUATION, LOCKED_REPLAY_BUDGET_BYTES, replayPrompt } fr
 import { McpBridge } from '../lib/mcp-bridge.js'
 import { assertSupportedAgyVersion, checkUnlock, prepareHome, reapOrphanAntigravityProcesses, resolveAgyBinary, resolvePythonArgv, syncOAuthToken } from '../lib/preflight.js'
 import { AntigravityRemote, INVOCATIONS } from '../lib/remote.js'
-import { answerPermission, recordReportedToolCall } from '../lib/tool-bridge.js'
+import { answerPermission, nativeReplayRisk, recordReportedToolCall } from '../lib/tool-bridge.js'
 import {
   decodeGenMetadata, decodeStepMetadata,
   evaluateDegradeFingerprint, sessionDbPath,
@@ -380,6 +381,120 @@ test('classifyAgentNotice intercepts terminal RESOURCE_EXHAUSTED 429 notices wit
     classifyAgentNotice('RESOURCE_EXHAUSTED means the quota is gone.'),
     { kind: 'emit' },
   )
+})
+
+const invalidArgument = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.'
+const invalidFrame = `\n⚠ ${invalidArgument}\n`
+
+test('agy 400 notices survive chunk splits without treating explanations as failures', () => {
+  for (const prefix of ['⚠ ', '⚠️ Error: ']) {
+    const line = prefix + invalidArgument
+    for (let i = 1; i < line.length; i++) {
+      assert.deepEqual(classifyAgentNotice(line.slice(0, i)), { kind: 'hold' }, line.slice(0, i))
+    }
+    for (const result of [classifyAgentNotice(`${line}\n`), classifyAgentNotice(line, true)]) {
+      assert.deepEqual(result, { kind: 'error', code: 'INVALID_REQUEST', message: invalidArgument })
+    }
+  }
+  for (const prose of [`The error was ${invalidArgument}`, `⚠ INVALID_ARGUMENT means bad input`, `${invalidArgument} Check your request.`, `${invalidFrame}Example only.`]) {
+    assert.deepEqual(classifyAgentNotice(prose, true), { kind: 'emit' })
+  }
+  for (const error of [new Error(`transport error (InvalidArgument, HTTP 400): ${invalidArgument}`),
+    new JsonRpcRemoteError('session/prompt', { code: -32000, message: 'INVALID_ARGUMENT (code 400): bad quota context' })]) {
+    assert.equal(mapError(error).code, 'INVALID_REQUEST')
+  }
+})
+
+test('agy 400 after four lazy tool groups: retry with the completed results and expanded tool set, not the broken session', async () => {
+  const groups = ['chats', 'status', 'topics', 'links']
+  const discovery = groups.reduceRight((afterTool, group) => ({
+    tool: { name: 'tool_list', args: { group }, lazy: true }, text: '', afterTool,
+  }), { thought: 'planning', chunks: ['\n', '⚠', ' INVAL', 'ID_ARGUMENT (code 400): Request contains an invalid argument.', '\n'] })
+  discovery.builtin = { name: 'read_file', kind: 'read' }
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' }, env: {
+    FAKE_AGY_EXTRA_MODELS: 'gemini-4-neon', FAKE_AGY_EFFORTS: 'high,xhigh',
+    FAKE_AGY_PLAN: JSON.stringify([discovery, { text: 'recovered' }]),
+  } })
+  const messages = [sys, user('u1', 'lookup')]
+  const tools = [{ ...read, name: 'tool_list' }, ...groups.map(name => ({ ...read, name, deferLoading: true }))]
+  const options = { provider: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'xhigh', sessionId: 'discovery-400', tools, messages }
+  for (const group of groups) {
+    const chunks = await collect(adapter.stream(options))
+    const [call] = callsOf(chunks)
+    assert.equal(call?.name, 'tool_list')
+    assert.equal(JSON.parse(call.arguments).group, group)
+    messages.push(assistantFrom(`a-${group}`, chunks), tool(`t-${group}`, call.id, `loaded-${group}`),
+      { id: `d-${group}`, role: 'developer', content: [{ type: 'tool-addition', toolName: group }], source: { kind: 'tool-registry' } })
+  }
+  const leaked = []
+  await assert.rejects(async () => {
+    for await (const c of adapter.stream(options)) leaked.push(c)
+  }, { code: 'ACP_SESSION_REBUILD' })
+  assert.ok(adapter.providerRetryPolicy().retryableCodes.includes('ACP_SESSION_REBUILD'))
+  assert.equal(textOf(leaked), '')
+  assert.equal(leaked.some(c => c.type === 'finish'), false)
+  const recovered = await collect(adapter.stream(options))
+  assert.equal(textOf(recovered), 'recovered')
+  assert.equal(callsOf(recovered).length, 0)
+  assert.equal(prompts().length, 2)
+  const [first, retry] = prompts()
+  assert.notEqual(retry.session, first.session)
+  for (const group of groups) {
+    assert.ok(!first.tools.includes(group) && retry.tools.includes(group))
+    assert.equal(retry.text.split(`loaded-${group}`).length, 2)
+  }
+  assert.doesNotMatch(retry.text, /INVALID_ARGUMENT/)
+  assert.ok(retry.text.endsWith(EMPTY_INPUT_CONTINUATION))
+})
+
+test('agy 400 does not blindly retry plain requests, prior commands, or repeated discovery failures', async () => {
+  const discovery = { tool: { name: 'tool_list' }, text: invalidFrame }
+  const plan = [{ text: invalidFrame }, { ...discovery, builtin: { name: 'run_command', kind: 'execute' } }, discovery, discovery]
+  const { adapter, prompts } = makeRuntime({ config: { engineMode: 'native' }, env: { FAKE_AGY_PLAN: JSON.stringify(plan) } })
+  const messages = [sys, user('u1', 'hello')]
+  const tools = [{ ...read, name: 'tool_list' }]
+  const opts = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: 'bounded-400', messages, tools }
+  assert.ok(!adapter.providerRetryPolicy().retryableCodes.includes('INVALID_REQUEST'))
+  await assert.rejects(collect(adapter.stream(opts)), { code: 'INVALID_REQUEST' })
+  for (const [i, code] of ['NATIVE_ACTION_UNCERTAIN', 'ACP_SESSION_REBUILD', 'INVALID_REQUEST'].entries()) {
+    if (i === 1) messages.push(user('u2', 'new request'))
+    const chunks = await collect(adapter.stream(opts))
+    const [call] = callsOf(chunks)
+    messages.push(assistantFrom(`a${i}`, chunks), tool(`result${i}`, call.id, 'loaded'))
+    tools.push({ ...read, name: `added${i}` })
+    await assert.rejects(collect(adapter.stream(opts)), { code })
+  }
+  assert.equal(prompts().length, 4)
+})
+
+test('agy 400 only rebuilds on generic failure after successful tool discovery, with no partial answer', async () => {
+  const cases = [
+    { name: 'send' }, { name: 'tool_list', isError: true }, { name: 'tool_list', unchanged: true },
+    { name: 'tool_list', chunks: ['partial answer', invalidFrame] },
+    { name: 'tool_list', chunks: ['⚠ INVALID_ARGUMENT (code 400): invalid quota field.\n'] },
+  ]
+  const plan = cases.map(({ name, chunks }) => ({ tool: { name }, text: '', afterTool: { chunks: chunks ?? [invalidFrame] } }))
+  const { adapter, prompts } = makeRuntime({ env: { FAKE_AGY_PLAN: JSON.stringify(plan) } })
+  for (const [i, { name, isError, unchanged }] of cases.entries()) {
+    const tools = [{ ...read, name }]
+    const messages = [sys, user(`u${i}`, 'test')]
+    const opts = { provider: 'antigravity', model: 'gemini-4-argon', sessionId: `no-replay-${i}`, messages, tools }
+    const chunks = await collect(adapter.stream(opts))
+    const [call] = callsOf(chunks)
+    messages.push(assistantFrom(`a${i}`, chunks), tool(`t${i}`, call.id, 'result', isError))
+    if (!unchanged) tools.push({ ...read, name: `new${i}` })
+    await assert.rejects(collect(adapter.stream(opts)), { code: 'INVALID_REQUEST' })
+  }
+  assert.equal(prompts().length, cases.length)
+})
+
+test('agy 400 lazy MCP discovery exception is not granted to other servers, actions or display titles', () => {
+  const wrapper = { kind: 'execute', name: 'call_mcp_tool', rawInput: { ServerName: 'dsh', ToolName: 'tool_list', Arguments: {} } }
+  assert.equal(nativeReplayRisk(wrapper), false)
+  for (const other of [{ conflict: true }, { name: 'run_command' }, { name: undefined, title: 'MCP Tool tool_list' },
+    { rawInput: { ServerName: 'other', ToolName: 'tool_list' } }, { rawInput: { ServerName: 'dsh', ToolName: 'send' } }]) {
+    assert.equal(nativeReplayRisk({ ...wrapper, ...other }), true)
+  }
 })
 
 test('agy network-issue text warnings fail as retryable TRANSPORT with zero leaked text and rebuild cleanly on retry', async () => {

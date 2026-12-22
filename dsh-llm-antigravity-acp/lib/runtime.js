@@ -16,7 +16,7 @@ import { applyModelAndEffort, detachBridge, freshReanswer, historyPrefixIntact, 
 import { AccountPool, accountEnv, accountProfileOf, accountVisibleModels, buildLayouts, ensureLayout, familyForModel, loginCommand, pluginHome, proxyUrlFromEnv, readAccountEmail, SYSTEM_ACCOUNT_ID, TRANSIENT_COOLDOWN_MS, } from "./accounts.js";
 import { ModelCatalog, intersectVisible, isListedModel, nearestEffort } from "./catalog.js";
 import { asDegradeAction, asEffort, asEngineMode, asQuotaSource, asQuotaSwitchThreshold, current, DEFAULT_QUOTA_SWITCH_THRESHOLD, EFFORTS } from "./config.js";
-import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, isModelCapacityFailure, isReanswerFailure, pumpStep, relayNotice } from "./conversation.js";
+import { AcpTurn, AWAIT_TOOL, AWAIT_TOOL_NAME, CALL_TOOL, CALL_TOOL_NAME, degradedRouteError, INVALID_ARGUMENT_NOTICE, isModelCapacityFailure, isReanswerFailure, pumpStep, relayNotice } from "./conversation.js";
 import { readSubscriptionPlan, VerificationRequiredError } from "./cloudcode.js";
 import { COMPACT_ENV, ContextProbe, officialWindow } from "./context-window.js";
 import { loginFiles } from "./credential-files.js";
@@ -81,6 +81,21 @@ function nativeActionUnconfirmed(conv, turn, messages) {
             return true;
     }
     return false;
+}
+/** Only a fresh session with a different tool set can repair a failed discovery exchange. */
+function canRebuildDiscovery(conv, turn, messages) {
+    if (conv.purpose !== MAIN_PURPOSE || !conv.dshSessionId || turn.calls.size === 0 || turn.pendingCalls.size > 0)
+        return false;
+    if (turn.hasAnswerText || turn.abandoned || turn.pendingMirrorCalls.size > 0 || turn.hasUnsettledParkedCalls())
+        return false;
+    if (conv.backgroundSubagentActive || conv.steerHandoff || conv.steerDispatching || conv.pendingSteerMessages.length > 0)
+        return false;
+    if (turn.nativeActions.size > 0 || [...conv.reportedToolCalls.values()].some(nativeReplayRisk))
+        return false;
+    if (![...conv.toolNames].some(name => !conv.advertisedToolNames.has(name)))
+        return false;
+    const completed = new Set(messages.flatMap(m => m.role === 'tool' && !m.isError ? [m.toolCallId] : []));
+    return [...turn.calls.values()].every(call => call.name === 'tool_list' && completed.has(call.id));
 }
 function availableMemoryBytes() {
     // On macOS and Linux, `os.freemem()` excludes reclaimable page cache; prefer
@@ -2139,7 +2154,16 @@ export class AntigravityRuntime {
                     return;
                 }
                 catch (error) {
+                    // Bad requests are not account failures, even if a field name mentions quota.
+                    if (error instanceof LlmError && (error.code === 'INVALID_REQUEST' || error.code === 'ACP_SESSION_REBUILD'))
+                        throw error;
                     if (error instanceof InterruptedNativeAction) {
+                        if (failureCode(error.failure) === 'INVALID_REQUEST') {
+                            throw LlmError.fromFailure({
+                                code: 'NATIVE_ACTION_UNCERTAIN',
+                                message: `${error.message} 原生工具可能已执行，为避免重复操作，未自动重放。请核对执行结果。`,
+                            });
+                        }
                         const retry = await this.recordPostEmitFailure(conv, slot, options.model, family, cooldownKey, attempted, error.failure);
                         // Preserve a terminal quota diagnostic when the pool cannot retry anyway.
                         const terminalQuota = retry === undefined && failureCode(error.failure) === 'QUOTA';
@@ -3680,8 +3704,14 @@ export class AntigravityRuntime {
             }
             const failure = mapError(error);
             const code = failureCode(failure);
-            const unsafe = conv.engineMode === 'native' && (code === 'QUOTA' || code === 'RATE_LIMIT' || code === 'AUTH')
+            const unsafe = conv.engineMode === 'native' && (code === 'QUOTA' || code === 'RATE_LIMIT' || code === 'AUTH' || code === 'INVALID_REQUEST')
                 && nativeActionUnconfirmed(conv, turn, options.messages);
+            // Check the current tool reports and steer state before tearing the turn down.
+            // The dirty session will be rebuilt with the expanded tool set on DSH retry.
+            const budget = this.turnBudgets.get(conv);
+            const rebuild = code === 'INVALID_REQUEST' && failure.message.endsWith(INVALID_ARGUMENT_NOTICE)
+                && !unsafe && !options.signal?.aborted && budget !== undefined && !budget.discoveryRebuilt
+                && canRebuildDiscovery(conv, turn, options.messages);
             this.clearSteerState(conv, 'The active step failed.');
             conv.backgroundSubagentActive = false;
             conv.reportedToolCalls.clear();
@@ -3691,6 +3721,13 @@ export class AntigravityRuntime {
             this.sessions.forget(conv.dshSessionId);
             if (unsafe)
                 throw new InterruptedNativeAction(failure);
+            if (rebuild) {
+                budget.discoveryRebuilt = true;
+                throw LlmError.fromFailure({
+                    code: 'ACP_SESSION_REBUILD', providerRetryAfterMs: 100,
+                    message: `${failure.message} Antigravity 将在新会话中沿用已有工具结果。`,
+                });
+            }
             throw failure;
         }
         if (finishKind === 'tool-calls') {
@@ -4907,6 +4944,9 @@ export function mapError(error) {
     const message = error instanceof Error ? error.message : String(error);
     if (error instanceof JsonRpcClosedError)
         return new LlmError(labeled('TRANSPORT', `Antigravity ACP link closed: ${message}`), 'TRANSPORT', { cause: error });
+    if (/\bINVALID_ARGUMENT\b|\bInvalidArgument,\s*HTTP 400\b/i.test(message)) {
+        return new LlmError(labeled('INVALID_REQUEST', message), 'INVALID_REQUEST', { cause: error });
+    }
     if (/VALIDATION_REQUIRED|verify your account/i.test(message)) {
         return new LlmError(`${message} Open Settings → Antigravity and use "Verify" on the account card to finish Google account verification.`, 'AUTH', { cause: error });
     }

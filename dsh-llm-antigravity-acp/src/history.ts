@@ -647,7 +647,9 @@ export async function replayPrompt(
   maxHistoryBytes?: number,
   cloak = false,
 ): Promise<AcpPromptBlock[]> {
-  const inputBlocks: AcpPromptBlock[] = input.length > 0
+  // A registry-only tail describes tools already mounted on the new session.
+  // It is not a new user request: resume from the preceding tool results.
+  const inputBlocks: AcpPromptBlock[] = input.length > 0 && !input.every(isPureToolUpdateDeveloperMessage)
     ? await inputPrompt(input, resolveImage, { cloak })
     : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
   const blocks: AcpPromptBlock[] = []

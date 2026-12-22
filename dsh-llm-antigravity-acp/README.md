@@ -2,6 +2,8 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
+**0.4.10**：修复 `agy` 把 `⚠ INVALID_ARGUMENT (code 400)` 当作正常回答显示的问题。仅在成功加载新工具组、尚无正文且没有操作重放风险时，遇到通用 400 会在新 ACP 会话中沿用工具结果，最多恢复一次。明确的参数错误不会自动重试或切换账号。
+
 **0.4.9**：修复 `agy` 将模型额度耗尽和登录过期提示作为普通回复发出时不切号的问题。换号时保留已有的 DSH 工具结果；原生命令缺少确认记录时暂停，避免自动重复操作。
 
 **0.4.8**：新增 Google 企业版与团队版套餐识别及专属徽标标注（覆盖 `Gemini Teams Standard` / `Gemini Teams Premium`、`Workspace Pay-As-You-Go`、`Google AI Ultra for Business`、`Gemini Enterprise Standard / Plus / Ultra / PAYG / EDU` 及 Google Workspace 各版本），自动修正旧缓存将 `Gemini Teams Premium` 误标为 `PRO` 的问题；适配企业/团队套餐无个人 5h/周进度条的配额展示与 `-paygo-disabled` 模型权限解析。
