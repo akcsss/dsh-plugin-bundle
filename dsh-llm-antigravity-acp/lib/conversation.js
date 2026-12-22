@@ -34,6 +34,9 @@ const HIGH_TRAFFIC_MESSAGE = 'Our servers are experiencing high traffic right no
 const HIGH_TRAFFIC_HEAD = 'our servers are experiencing high traffic right now, please try again in a minute';
 /** Terminal 429 overload notice agy 1.5.22+ streams as message text after exhausting its internal retries. */
 const RESOURCE_EXHAUSTED_PREFIX = 'RESOURCE_EXHAUSTED';
+/** agy 1.6.1 reports this upstream failure as assistant text followed by end_turn. */
+const INVALID_ARGUMENT_HEAD = 'INVALID_ARGUMENT (code 400):';
+export const INVALID_ARGUMENT_NOTICE = `${INVALID_ARGUMENT_HEAD} Request contains an invalid argument.`;
 // agy 1.6 may omit both the HTTP code and the warning sign. Its conditional
 // license reminder is part of the quota notice, not a sign-in failure.
 const CAPACITY_HEAD = 'you have exhausted your capacity on this model';
@@ -252,6 +255,14 @@ export function classifyAgentNotice(raw, final = false) {
         return { kind: 'hold' };
     }
     if (normalized.trimStart().startsWith('⚠') && exhaustedBody.length > 0) {
+        // Match the whole warning line, never a mention of 400 in a normal reply.
+        if (!final && !warningLineEnded(normalized) && INVALID_ARGUMENT_HEAD.startsWith(exhaustedBody))
+            return { kind: 'hold' };
+        if (exhaustedBody.startsWith(INVALID_ARGUMENT_HEAD) && !exhaustedBody.includes('\n')) {
+            if (!final && !warningLineEnded(normalized))
+                return { kind: 'hold' };
+            return { kind: 'error', code: 'INVALID_REQUEST', message: exhaustedBody };
+        }
         const auth = classifyMarkedAuth(normalized, exhaustedBody, final);
         if (auth !== undefined)
             return auth;
@@ -398,6 +409,8 @@ export class AcpTurn {
     relaying = false;
     /** The turn produced visible text or a tool call. */
     produced = false;
+    /** Non-notice answer text received, even if the route check is still buffering it. */
+    hasAnswerText = false;
     /** Whether any step of this ACP turn already streamed reasoning (`thought`). */
     sawThought = false;
     /** Prompt generation bound to this turn's currently active `session/prompt` RPC. */
@@ -854,6 +867,7 @@ export class AcpTurn {
             return;
         }
         if (combined.trim().length > 0) {
+            this.hasAnswerText = true;
             this.agentFailure = undefined;
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;
@@ -890,6 +904,7 @@ export class AcpTurn {
             return '';
         }
         if (held.trim().length > 0) {
+            this.hasAnswerText = true;
             this.agentFailure = undefined;
             this.pendingNativeDenials.length = 0;
             this.lastMcpDenial = undefined;

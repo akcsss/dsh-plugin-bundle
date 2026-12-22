@@ -176,6 +176,14 @@ export function nativeReplayRisk(call) {
         return true;
     if (call.serverName === MCP_SERVER_NAME)
         return false;
+    // agy 1.6.1 labels lazy MCP discovery as native execution. This is only a
+    // replay check, never permission to run a tool or trust a display title.
+    if (call.name === 'call_mcp_tool' && call.kind === 'execute' && call.serverName === undefined && call.toolName === undefined) {
+        const input = call.rawInput;
+        if (input !== null && typeof input === 'object' && 'ServerName' in input && 'ToolName' in input
+            && input.ServerName === MCP_SERVER_NAME && input.ToolName === 'tool_list')
+            return false;
+    }
     if (call.kind === 'edit' || call.kind === 'delete' || call.kind === 'move' || call.kind === 'execute')
         return true;
     if (call.name !== undefined)
