@@ -2,6 +2,10 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
+**0.4.11**：
+- **适配 Antigravity 2.40+ Unified（`884` + `flexible-api`）与双通道 OAuth**：现代 `agy`（`>= 1.5.28`）登录默认改走 `agy login --no-browser`（Unified 通道），支持在登录面板中一键切换 `Unified (2.40+)` / `旧版个人` 通道，并自动识别双通道凭据（保留原有旧版凭据与新版并存）；Cloud Code 请求为 Unified 消费级账号自动补传 `X-Aicode-Account-Track: consumer` 并在轨道不匹配（`GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` / `SUBSCRIPTION_REQUIRED` / `PERMISSION_DENIED`）时单次自动切换重试，同时更新默认 Hub User-Agent 至 `2.42.0`；全链路识别 `unauthorized_client` / `invalid_client` 续期拒绝并触发切号与「需要重新登录」引导；修复已有账号点击重新登录/一键「升级 2.40+」时轮询误判旧邮箱导致登录面板瞬间自动关闭的问题。
+- **适配 `agy acp` 内置 `ask_question`（ACP `elicitation/create` 表单协议）**：与 DSH 原生用户提问卡片及回复气泡双向联动，握手声明 `elicitation.form`，将模型发起的内置提问桥接为原生 `ask_user_question` 步骤，自动规整 `(Recommended)` / `（推荐）` 前缀为 DSH 徽章后缀，支持单选、多选、自定义输入、单项跳过、整批取消、`timed` 模式 `timeout: -1`、大文本不截断及子代理安全降级，并避免在 `mirrorNativeSteps` 下重复镜像为 `agy_native`。
+
 **0.4.10**：修复 `agy` 把 `⚠ INVALID_ARGUMENT (code 400)` 当作正常回答显示的问题。仅在成功加载新工具组、尚无正文且没有操作重放风险时，遇到通用 400 会在新 ACP 会话中沿用工具结果，最多恢复一次。明确的参数错误不会自动重试或切换账号。
 
 **0.4.9**：修复 `agy` 将模型额度耗尽和登录过期提示作为普通回复发出时不切号的问题。换号时保留已有的 DSH 工具结果；原生命令缺少确认记录时暂停，避免自动重复操作。
