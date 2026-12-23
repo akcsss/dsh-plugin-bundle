@@ -1490,7 +1490,7 @@ test('AccountsPanel renders account cards, forwards SmallButton style, and suppo
   view.unmount()
 })
 
-test('the sign-in ticket copies its link and terminal command from their own rows', async () => {
+test('the sign-in ticket copies its link from its own row and omits the terminal command box', async () => {
   const writes = []
   const url = 'https://accounts.google.com/o/oauth2/auth?client_id=abc&code_challenge=xyz'
   const command = 'HOME=/tmp/acc-qih25eai /usr/local/bin/agy acp --login'
@@ -1512,21 +1512,19 @@ test('the sign-in ticket copies its link and terminal command from their own row
   findOne(view.tree, (n) => n.tag === 'button' && textOf(n) === '登录').props.onClick()
   await flush()
 
-  // Each read-only line is its own flex row: the text keeps the free width and
-  // the copy control keeps its own, so a long URL never pushes it out of view.
+  // The sign-in link keeps its own copyable flex row; the terminal command box is omitted.
   const rows = findAll(view.tree, (n) => n.props && 'data-agy-ticket' in n.props)
-  assert.deepEqual(rows.map((n) => n.props['data-agy-ticket']), ['link', 'command'])
+  assert.deepEqual(rows.map((n) => n.props['data-agy-ticket']), ['link'])
   assert.equal(rows.every((n) => n.props.className === 'dsh-agy-ticket-row'), true)
   const copyButtons = findAll(view.tree, (n) => n.tag === 'button' && n.props['data-agy-copy'] !== undefined)
-  assert.deepEqual(copyButtons.map((n) => n.props['data-agy-copy']), ['link', 'command'])
-  assert.deepEqual(copyButtons.map((n) => n.props['aria-label']), ['复制授权链接', '复制终端命令'])
+  assert.deepEqual(copyButtons.map((n) => n.props['data-agy-copy']), ['link'])
+  assert.deepEqual(copyButtons.map((n) => n.props['aria-label']), ['复制授权链接'])
   assert.ok(findOne(rows[0], (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'link'),
     'the link row owns the link copy action')
-  assert.ok(findOne(rows[1], (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'command'),
-    'the command row owns the command copy action')
+  assert.equal(findOne(view.tree, (n) => n.props && n.props.className === 'dsh-agy-ticket-command'), null,
+    'the terminal command box is not rendered')
 
-  // Copying is per line, reports success on the button itself, and never
-  // disturbs the surrounding card.
+  // Copying reports success on the button itself and never disturbs the surrounding card.
   findOne(rows[0], (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'link').props.onClick()
   await flush()
   assert.deepEqual(writes, [url])
@@ -1536,11 +1534,6 @@ test('the sign-in ticket copies its link and terminal command from their own row
   assert.equal(copied.props.title, '已复制')
   assert.ok(findOne(copied, (n) => n.props && n.props.className === 'dsh-agy-check'),
     'the copied state swaps in the check glyph')
-
-  findOne(view.tree, (n) => n.tag === 'button' && n.props['data-agy-copy'] === 'command').props.onClick()
-  await flush()
-  assert.deepEqual(writes, [url, command])
-  assert.equal(findOne(view.tree, (n) => n.props && n.props.className === 'dsh-agy-ticket-command').props.children[0], command)
   assert.ok(findOne(view.tree, (n) => n.tag === 'input' && n.props['aria-label'] === '授权码'),
     'the paste field survives the added controls')
 

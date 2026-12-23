@@ -1122,9 +1122,8 @@ window.__ModuleLoader__.load({
       // One copyable line: the wrapped text keeps every remaining pixel and the
       // copy control keeps its own, so neither squeezes the other at any width.
       '.dsh-agy-ticket-row{display:flex;align-items:flex-start;gap:6px;min-width:0}',
-      '.dsh-agy-ticket-row > .dsh-agy-ticket-link,.dsh-agy-ticket-row > .dsh-agy-ticket-command{flex:1 1 auto;min-width:0}',
+      '.dsh-agy-ticket-row > .dsh-agy-ticket-link{flex:1 1 auto;min-width:0}',
       '.dsh-agy-ticket-link{color:var(--dsw-alias-link);font-size:13px;overflow-wrap:anywhere}',
-      '.dsh-agy-ticket-command{font-size:12px;opacity:0.9;white-space:pre-wrap;overflow-wrap:anywhere;padding:6px 8px;background:color-mix(in srgb, currentColor 10%, transparent);border-radius:var(--dsw-radius-sm)}',
       // A quiet icon action that still reads as a target: the same hairline
       // border as the panel's other buttons, no fill until hover, and a
       // success tick that replaces the glyph instead of resizing the row.
@@ -2050,13 +2049,6 @@ window.__ModuleLoader__.load({
               kind: 'link',
               text: ticket.url,
               label: t('Copy sign-in link', '复制授权链接'),
-            })) : null,
-          ticket.command ? h('div', { className: 'dsh-agy-ticket-row', 'data-agy-ticket': 'command' },
-            h('code', { className: 'dsh-agy-ticket-command' }, ticket.command),
-            h(CopyButton, {
-              kind: 'command',
-              text: ticket.command,
-              label: t('Copy terminal command', '复制终端命令'),
             })) : null,
           h('div', { className: 'dsh-agy-inline-row-wrap' },
             h('input', {
