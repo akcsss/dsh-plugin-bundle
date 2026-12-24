@@ -2,6 +2,11 @@
 
 把本机已登录的 Google Antigravity CLI（`agy`）作为 DeepSeek Harness 的一级模型 provider 接入。模型出现在输入框右下角的模型选择器里，与 DeepSeek、GLM 等直连 provider 同级使用。DSH 和 CLI 分别管理自己的上下文压缩。
 
+**0.4.12**：
+- **适配 `agy 1.6.x` 内置 `schedule` 后台交接**：识别保持 `in_progress` 的 `schedule` 后台移交帧（支持数组 `content` 与深层 `rawOutput` 嵌套），立即以 `background` 结算 `agy_native · schedule` 镜像卡、排空 `inFlightNativeTools` 并启用 `wait_background` 安静落盘，支持等待期间持续插话不取消定时器；真实终态到达时自动唤醒 `wait_background`、跨回合准确补记 `completedMirrors`，并保持取消抑制期间与旧版 `completed` 交接路径下的后台活跃状态一致。
+- **冷重放预算对齐 `agy 1.6.3` 单次输入上限（160KB → 140KB）并完善超长消息截断**：避免长会话冷重建时尾部最新用户输入被静默截断；单条超预算的非工具历史消息保留预算内前缀，对含超大 `tool-call` 参数的 `assistant` 消息保留调用头并截断参数，且混淆模式下的 `system` 截断标记保持完整。
+- **提前无破坏兼容 DSH 0.4.x 关联服务键**：前端设置客户端优先解析 `remote:antigravityAcp`，缺失目标方法时平滑回退至 `remote.antigravityAcp`，同时保持对 DSH 0.2.x / 0.3.x 兼容（`engines.dsh` 区间待实机验证 DSH 0.4.x 后统一放宽）。
+
 **0.4.11**：
 - **适配 Antigravity 2.40+ Unified（`884` + `flexible-api`）与双通道 OAuth**：现代 `agy`（`>= 1.5.28`）登录默认改走 `agy login --no-browser`（Unified 通道），支持在登录面板中一键切换 `Unified (2.40+)` / `旧版个人` 通道，并自动识别双通道凭据（保留原有旧版凭据与新版并存）；Cloud Code 请求为 Unified 消费级账号自动补传 `X-Aicode-Account-Track: consumer` 并在轨道不匹配（`GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT` / `SUBSCRIPTION_REQUIRED` / `PERMISSION_DENIED`）时单次自动切换重试，同时更新默认 Hub User-Agent 至 `2.42.0`；全链路识别 `unauthorized_client` / `invalid_client` 续期拒绝并触发切号与「需要重新登录」引导；修复已有账号点击重新登录/一键「升级 2.40+」时轮询误判旧邮箱导致登录面板瞬间自动关闭的问题。
 - **适配 `agy acp` 内置 `ask_question`（ACP `elicitation/create` 表单协议）**：与 DSH 原生用户提问卡片及回复气泡双向联动，握手声明 `elicitation.form`，将模型发起的内置提问桥接为原生 `ask_user_question` 步骤，自动规整 `(Recommended)` / `（推荐）` 前缀为 DSH 徽章后缀，支持单选、多选、自定义输入、单项跳过、整批取消、`timed` 模式 `timeout: -1`、大文本不截断及子代理安全降级，并避免在 `mirrorNativeSteps` 下重复镜像为 `agy_native`。

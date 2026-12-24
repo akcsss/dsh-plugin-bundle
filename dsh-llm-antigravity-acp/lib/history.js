@@ -686,7 +686,7 @@ function historyTranscript(history, budget, cloak = false) {
             if (parts.length === 0 && budget > 1024) {
                 const truncated = message.role === 'tool'
                     ? truncatedToolTranscript(message, budget, cloak, mirrorIndex)
-                    : truncatedMessageTranscript(message, budget, cloak, mirrorIndex);
+                    : truncatedMessageTranscript(message, budget, cloak);
                 if (truncated !== undefined) {
                     parts.unshift(truncated);
                     dropped = index;
@@ -709,23 +709,82 @@ function historyTranscript(history, budget, cloak = false) {
     const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`;
     return { text, kept };
 }
-function truncatedMessageTranscript(message, budget, cloak = false, mirrorIndex) {
-    const marker = '\n[message truncated to fit the context replay budget]';
-    const rawText = message.role === 'assistant'
-        ? renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'))
-        : renderBlocks(message.content);
-    if (rawText.length === 0)
+const MESSAGE_TRUNCATED_MARKER = '\n[message truncated to fit the context replay budget]';
+const TOOL_CALL_TRUNCATED_MARKER = '\n[tool call arguments truncated to fit the context replay budget]';
+function fitTaggedBlock(open, body, marker, close, budget) {
+    const limit = budget - utf8Bytes(open) - utf8Bytes(marker) - utf8Bytes(close);
+    if (limit <= 0)
         return undefined;
-    let limit = budget - utf8Bytes(marker);
-    for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
-        const content = [{ type: 'text', text: `${headWithinBytes(rawText, limit)}${marker}` }];
-        const rendered = renderTranscript([{ ...message, content }], cloak, mirrorIndex);
-        const bytes = utf8Bytes(rendered);
-        if (bytes <= budget)
-            return rendered;
-        limit -= bytes - budget;
+    return `${open}${headWithinBytes(body, limit)}${marker}${close}`;
+}
+function truncatedAssistantTranscript(message, budget) {
+    const parts = [];
+    let used = 0;
+    const pushExactOrTruncate = (open, body, marker, close) => {
+        const separator = parts.length === 0 ? 0 : 2;
+        const exact = `${open}${body}${close}`;
+        const exactBytes = utf8Bytes(exact);
+        if (used + separator + exactBytes <= budget) {
+            parts.push(exact);
+            used += separator + exactBytes;
+            return true;
+        }
+        const fitted = fitTaggedBlock(open, body, marker, close, budget - used - separator);
+        if (fitted !== undefined) {
+            parts.push(fitted);
+            used += separator + utf8Bytes(fitted);
+        }
+        return false;
+    };
+    const text = renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'));
+    if (text.length > 0 && !pushExactOrTruncate('<assistant>\n', text, MESSAGE_TRUNCATED_MARKER, '\n</assistant>')) {
+        return parts.length > 0 ? parts.join('\n\n') : undefined;
     }
-    return undefined;
+    for (const block of message.content) {
+        if (block.type !== 'tool-call')
+            continue;
+        if (block.name === NATIVE_MIRROR_TOOL_NAME) {
+            const parsed = parseMirroredToolArguments(block.arguments);
+            if (parsed.tool === NATIVE_WAIT_TOOL_NAME)
+                continue;
+            const detail = parsed.detail !== undefined && parsed.detail.length > 0 ? ` (${parsed.detail})` : '';
+            if (!pushExactOrTruncate(`<native_tool id="${block.id}" name="${parsed.tool}">`, detail, ' [truncated]', '</native_tool>')) {
+                break;
+            }
+            continue;
+        }
+        if (!pushExactOrTruncate(`<tool_call id="${block.id}" name="${AGENT_TOOL_PREFIX}${block.name}">\n`, block.arguments, TOOL_CALL_TRUNCATED_MARKER, '\n</tool_call>')) {
+            break;
+        }
+    }
+    return parts.length > 0 ? parts.join('\n\n') : undefined;
+}
+function truncatedMessageTranscript(message, budget, cloak = false) {
+    switch (message.role) {
+        case 'user': {
+            const rawText = renderBlocks(message.content);
+            if (rawText.length === 0)
+                return undefined;
+            return fitTaggedBlock('<user>\n', rawText, MESSAGE_TRUNCATED_MARKER, '\n</user>', budget);
+        }
+        case 'developer': {
+            const rawText = renderBlocks(message.content);
+            if (rawText.length === 0)
+                return undefined;
+            return fitTaggedBlock('<harness_notice>\n', rawText, MESSAGE_TRUNCATED_MARKER, '\n</harness_notice>', budget);
+        }
+        case 'system': {
+            const rawText = renderBlocks(message.content);
+            if (rawText.length === 0)
+                return undefined;
+            const body = cloak ? cloakProse(sanitizeSystemPrompt(rawText)) : rawText;
+            return fitTaggedBlock('<system_update>\n', body, MESSAGE_TRUNCATED_MARKER, '\n</system_update>', budget);
+        }
+        case 'assistant':
+            return truncatedAssistantTranscript(message, budget);
+        default:
+            return undefined;
+    }
 }
 function truncatedToolTranscript(message, budget, cloak = false, mirrorIndex) {
     const marker = '\n[tool result truncated to fit the context replay budget]';

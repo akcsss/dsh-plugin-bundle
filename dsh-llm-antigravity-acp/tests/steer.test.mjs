@@ -2255,6 +2255,66 @@ test('agy 1.6.x one-shot schedule background handoff settles mirror, commits qui
   assert.equal(tSup.inFlightNativeTools.has('sched_sup'), false, 'suppressIncomingUpdates must still drain inFlightNativeTools on schedule handoff')
   assert.equal(settledCount, 1, 'onNativeToolSettled fires even while suppressIncomingUpdates is true')
   assert.deepEqual(supBg, [], 'suppressIncomingUpdates keeps onBackgroundSubagent side-effect suppressed')
+  // Once suppression ends, a surviving background schedule reconciles backgroundSubagentActive to true and clears on terminal
+  tSup.suppressIncomingUpdates = false
+  assert.deepEqual(supBg, [true], 'unsuppressing reconciles surviving background schedule state')
+  tSup.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_sup', status: 'completed' })
+  assert.deepEqual(supBg, [true, false], 'completing reconciled schedule clears backgroundSubagentActive')
+  assert.ok(tSup.completedMirrors.has('sched_sup'), 'completing reconciled schedule records completedMirrors')
+
+  // Part A3: handoff arriving on a successor turn after turn handoff still records completedMirrors
+  const tPre = new AcpTurn('t_sched_pre', true, true)
+  tPre.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sched_xturn', title: 'Run schedule 10m', status: 'in_progress' })
+  const xMirror = [...tPre.mirrorCalls.values()].find(m => m.acpToolCallId === 'sched_xturn')
+  assert.ok(xMirror, 'Run schedule 10m creates a mirror call')
+  const tPost = new AcpTurn('t_sched_post', true, true)
+  const postBg = []
+  tPost.onBackgroundSubagent = a => postBg.push(a)
+  tPost.inheritNativeStateFrom(tPre)
+  tPost.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_xturn',
+    status: 'in_progress',
+    rawOutput: { output: { content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: task-deep' } }] } },
+  })
+  assert.deepEqual(postBg, [true], 'deep rawOutput handoff on successor turn arms backgroundSubagentActive')
+  assert.equal(tPost.inFlightNativeTools.has('sched_xturn'), false)
+  tPost.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_xturn', status: 'completed' })
+  assert.equal(tPost.completedMirrors.get('sched_xturn'), xMirror.id, 'completion on successor turn after late handoff still records completedMirrors')
+  assert.deepEqual(postBg, [true, false])
+
+  // Part A4: legacy completed-with-handoff frame stays idempotent on duplicate and clears on subsequent non-handoff terminal update
+  const tLeg = new AcpTurn('t_sched_legacy', true, true)
+  const legBg = []
+  tLeg.onBackgroundSubagent = a => legBg.push(a)
+  tLeg.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sched_leg', name: 'schedule', status: 'in_progress' })
+  tLeg.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_leg',
+    status: 'completed',
+    content: { type: 'text', text: 'Tool is running as a background task with task id: task-leg' },
+  })
+  assert.deepEqual(legBg, [true])
+  // Duplicate handoff frame must stay idempotent and not falsely wake/clear
+  tLeg.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'sched_leg',
+    status: 'completed',
+    content: { type: 'text', text: 'Tool is running as a background task with task id: task-leg' },
+  })
+  assert.deepEqual(legBg, [true])
+  const legWait = tLeg.createBackgroundWaitCall('waiting')
+  tLeg.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_leg', status: 'completed' })
+  assert.deepEqual(legBg, [true, false], 'subsequent non-handoff terminal update clears legacy schedule from backgroundSubagentActive')
+  assert.equal((await legWait.result.promise).status, 'resumed')
+
+  // Part A5: refused background schedule maps to refused card title instead of resumed
+  const mirrorTool = createNativeMirrorTool(async () => ({ tool: 'wait_background', status: 'refused', summary: 'Scheduled background task refused.' }))
+  const refusedPres = mirrorTool.presentResult(
+    { tool: NATIVE_WAIT_TOOL_NAME },
+    { content: [{ type: 'text', text: 'Scheduled background task refused.' }], isError: false },
+  )
+  assert.equal(refusedPres.title, 'agy · background wait refused')
 
   const tFail = new AcpTurn('t_sched_fail', true, true)
   tFail.onUpdate({

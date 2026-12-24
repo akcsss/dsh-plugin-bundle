@@ -3039,6 +3039,7 @@ test('client resolves both DSH 0.4 colon key (remote:antigravityAcp) and legacy 
 
   // 3. When colon key holds an incomplete placeholder lacking the target method, fall back to dot key
   let fallbackUsed = false
+  let quotaFallbackUsed = false
   const partialEnv = loadClientPlugin({
     language: 'zh-CN',
     remoteServices: {
@@ -3048,6 +3049,10 @@ test('client resolves both DSH 0.4 colon key (remote:antigravityAcp) and legacy 
           fallbackUsed = true
           return { state: 'ready', version: '1.6.3-dot-fallback', accounts: [] }
         },
+        quota: async () => {
+          quotaFallbackUsed = true
+          return { status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }
+        },
       },
     },
   })
@@ -3055,4 +3060,7 @@ test('client resolves both DSH 0.4 colon key (remote:antigravityAcp) and legacy 
   const partialRes = await partialProps.client.statusNow()
   assert.equal(fallbackUsed, true)
   assert.equal(partialRes.version, '1.6.3-dot-fallback')
+  const partialQuota = await partialProps.client.quota()
+  assert.equal(quotaFallbackUsed, true)
+  assert.equal(partialQuota.status, 'ok')
 })

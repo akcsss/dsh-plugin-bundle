@@ -455,10 +455,10 @@ export class AcpTurn {
   private readonly backgroundSubagentCallIds = new Set<string>()
   /** ACP `toolCallId`s identified as built-in `schedule` calls (which stay `in_progress` after background handoff in `agy 1.6.x`). */
   private readonly scheduleToolCallIds = new Set<string>()
-  /** Background `schedule` calls that already handed off to a background task while staying `in_progress`. */
+  /** Background `schedule` calls that already handed off to a background task. */
   private readonly backgroundHandedOffCallIds = new Set<string>()
-  /** Mirror call ids for background-handed-off `schedule` calls, carried across turn handoffs so genuine ACP completion still records `completedMirrors`. */
-  private readonly backgroundMirrorIds = new Map<string, string>()
+  /** DSH mirror call ids keyed by ACP `toolCallId`, carried across turn handoffs so genuine ACP completion still records `completedMirrors`. */
+  private readonly mirrorIdByAcpCallId = new Map<string, string>()
   /** Claimed steer messages deferred when an MCP call parked during mirror-step image reads; flushed on MCP delivery. */
   readonly deferredSteerExtras: RequestMessage[] = []
   /** Tool-delta notices deferred alongside {@link deferredSteerExtras} until MCP delivery settles. */
@@ -487,8 +487,21 @@ export class AcpTurn {
   promptEnded = false
   /** Terminal error recorded by {@link pushError}, observable even when earlier visible text is still queued ahead of it. */
   promptError: Error | undefined
+  private _suppressIncomingUpdates = false
+  /** True when `backgroundSubagentCallIds` changed while incoming updates were suppressed and needs syncing on unsuppress. */
+  private backgroundSubagentDirtyWhileSuppressed = false
   /** True while waiting for a rejected concurrent prompt to cancel `previousTurn`; ignores stale chunks except tool completions. */
-  suppressIncomingUpdates = false
+  get suppressIncomingUpdates(): boolean {
+    return this._suppressIncomingUpdates
+  }
+  set suppressIncomingUpdates(value: boolean) {
+    const wasSuppressed = this._suppressIncomingUpdates
+    this._suppressIncomingUpdates = value
+    if (wasSuppressed && !value && this.backgroundSubagentDirtyWhileSuppressed) {
+      this.backgroundSubagentDirtyWhileSuppressed = false
+      this.onBackgroundSubagent?.(this.backgroundSubagentCallIds.size > 0)
+    }
+  }
   /** A parked call was answered with a still-running notice and the agent has not resumed waiting yet. */
   relaying = false
   /** The turn produced visible text or a tool call. */
@@ -697,8 +710,8 @@ export class AcpTurn {
     for (const id of previous.scheduleToolCallIds) this.scheduleToolCallIds.add(id)
     this.backgroundHandedOffCallIds.clear()
     for (const id of previous.backgroundHandedOffCallIds) this.backgroundHandedOffCallIds.add(id)
-    this.backgroundMirrorIds.clear()
-    for (const [id, mirrorId] of previous.backgroundMirrorIds) this.backgroundMirrorIds.set(id, mirrorId)
+    this.mirrorIdByAcpCallId.clear()
+    for (const [id, mirrorId] of previous.mirrorIdByAcpCallId) this.mirrorIdByAcpCallId.set(id, mirrorId)
   }
 
   /**
@@ -876,6 +889,7 @@ export class AcpTurn {
       const updateText = isSchedule ? extractUpdateText(update) : ''
       const hasBackgroundHandoffText = isSchedule && BACKGROUND_HANDOFF_RE.test(updateText)
       const alreadyHandedOff = this.backgroundHandedOffCallIds.has(update.toolCallId)
+      const isLegacyScheduleHandoff = isSchedule && status === 'completed' && hasBackgroundHandoffText
       // Detect background handoff even while `suppressIncomingUpdates` is true so
       // `inFlightNativeTools` drains and tool-boundary cancel waits never deadlock.
       const handedOffNow = isSchedule && !isTerminal && !alreadyHandedOff && hasBackgroundHandoffText
@@ -888,10 +902,15 @@ export class AcpTurn {
         if (wasBusy && this.inFlightNativeTools.size === 0) {
           this.onNativeToolSettled?.()
         }
-        wasHandedOffOnTerminal = this.backgroundHandedOffCallIds.delete(update.toolCallId)
-        const handedOffMirrorId = this.backgroundMirrorIds.get(update.toolCallId)
-        this.backgroundMirrorIds.delete(update.toolCallId)
-        this.scheduleToolCallIds.delete(update.toolCallId)
+        const trackedMirrorId = this.mirrorIdByAcpCallId.get(update.toolCallId)
+        if (!isLegacyScheduleHandoff) {
+          wasHandedOffOnTerminal = this.backgroundHandedOffCallIds.delete(update.toolCallId)
+          this.mirrorIdByAcpCallId.delete(update.toolCallId)
+          this.scheduleToolCallIds.delete(update.toolCallId)
+        } else {
+          this.scheduleToolCallIds.add(update.toolCallId)
+          this.backgroundHandedOffCallIds.add(update.toolCallId)
+        }
         const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId)
         if (existingMirror !== undefined) {
           // Record real ACP completion even when the mirror was settled early as `background`
@@ -899,30 +918,35 @@ export class AcpTurn {
           if (status === 'completed' && (!existingMirror.settled || wasHandedOffOnTerminal)) {
             this.completedMirrors.set(update.toolCallId, existingMirror.id)
           }
-          this.resolveMirrorCall(existingMirror, {
-            tool: existingMirror.tool,
-            status,
-            summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, status),
-          })
-        } else if (status === 'completed' && wasHandedOffOnTerminal && handedOffMirrorId !== undefined) {
-          this.completedMirrors.set(update.toolCallId, handedOffMirrorId)
+          if (!this._suppressIncomingUpdates) {
+            this.resolveMirrorCall(existingMirror, {
+              tool: existingMirror.tool,
+              status,
+              summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, status),
+            })
+          }
+        } else if (status === 'completed' && trackedMirrorId !== undefined) {
+          this.completedMirrors.set(update.toolCallId, trackedMirrorId)
         }
-        if ((status !== 'completed' || wasHandedOffOnTerminal) && this.backgroundSubagentCallIds.delete(update.toolCallId)) {
-          if (this.backgroundSubagentCallIds.size === 0) this.onBackgroundSubagent?.(false)
-        } else if (
-          isSchedule
-          && status === 'completed'
-          && !wasHandedOffOnTerminal
-          && hasBackgroundHandoffText
-          && !this.suppressIncomingUpdates
-        ) {
+        if (isLegacyScheduleHandoff) {
           // Legacy `agy`: `schedule` resolves `completed` immediately while handing off a background timer.
+          // Keeping it in `backgroundHandedOffCallIds` also lets a later non-handoff terminal update clear it cleanly.
           if (!this.backgroundSubagentCallIds.has(update.toolCallId)) {
             this.backgroundSubagentCallIds.add(update.toolCallId)
-            this.onBackgroundSubagent?.(true)
+            if (this._suppressIncomingUpdates) {
+              this.backgroundSubagentDirtyWhileSuppressed = true
+            } else {
+              this.onBackgroundSubagent?.(true)
+            }
+          }
+        } else if ((status !== 'completed' || wasHandedOffOnTerminal) && this.backgroundSubagentCallIds.delete(update.toolCallId)) {
+          if (this._suppressIncomingUpdates) {
+            this.backgroundSubagentDirtyWhileSuppressed = true
+          } else if (this.backgroundSubagentCallIds.size === 0) {
+            this.onBackgroundSubagent?.(false)
           }
         }
-        if (wasHandedOffOnTerminal && !this.suppressIncomingUpdates && !this.relaying) {
+        if (wasHandedOffOnTerminal && !this._suppressIncomingUpdates && !this.relaying) {
           const wakeStatus = status === 'completed' ? 'resumed' : status
           const wakeSummary = status === 'completed'
             ? 'Scheduled background task finished.'
@@ -934,16 +958,18 @@ export class AcpTurn {
         if (wasBusy && this.inFlightNativeTools.size === 0) {
           this.onNativeToolSettled?.()
         }
-        const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId)
-        if (existingMirror !== undefined) {
-          this.backgroundMirrorIds.set(update.toolCallId, existingMirror.id)
-        }
-        if (!this.suppressIncomingUpdates) {
-          if (!this.backgroundSubagentCallIds.has(update.toolCallId)) {
-            this.backgroundSubagentCallIds.add(update.toolCallId)
+        if (!this.backgroundSubagentCallIds.has(update.toolCallId)) {
+          this.backgroundSubagentCallIds.add(update.toolCallId)
+          if (this._suppressIncomingUpdates) {
+            this.backgroundSubagentDirtyWhileSuppressed = true
+          } else {
             this.onBackgroundSubagent?.(true)
           }
-          if (existingMirror !== undefined) {
+        }
+        const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId)
+        if (existingMirror !== undefined) {
+          this.mirrorIdByAcpCallId.set(update.toolCallId, existingMirror.id)
+          if (!this._suppressIncomingUpdates) {
             this.resolveMirrorCall(existingMirror, {
               tool: existingMirror.tool,
               status: 'background',
@@ -951,11 +977,11 @@ export class AcpTurn {
             })
           }
         }
-      } else if (!this.suppressIncomingUpdates) {
+      } else if (!this._suppressIncomingUpdates) {
         this.inFlightNativeTools.add(update.toolCallId)
         this.lastVisibleTextAt = 0
       }
-      if (this.suppressIncomingUpdates) return
+      if (this._suppressIncomingUpdates) return
       if (!this.tracedToolCallIds.has(update.toolCallId)) {
         const desc = describeNativeBuiltinToolUpdate(update)
         if (desc !== undefined) {
@@ -995,13 +1021,15 @@ export class AcpTurn {
                 status,
                 summary: formatNativeToolResultSummary(desc.tool, desc.detail, status),
               })
-            } else if (isBackgroundHandedOff) {
-              this.backgroundMirrorIds.set(update.toolCallId, mirror.id)
-              this.resolveMirrorCall(mirror, {
-                tool: desc.tool,
-                status: 'background',
-                summary: formatNativeToolResultSummary(desc.tool, desc.detail, 'background'),
-              })
+            } else {
+              this.mirrorIdByAcpCallId.set(update.toolCallId, mirror.id)
+              if (isBackgroundHandedOff) {
+                this.resolveMirrorCall(mirror, {
+                  tool: desc.tool,
+                  status: 'background',
+                  summary: formatNativeToolResultSummary(desc.tool, desc.detail, 'background'),
+                })
+              }
             }
             if (!this.relaying) this.events.push({ kind: 'native-tool', call: mirror })
           } else if (!this.relaying) {
@@ -1144,21 +1172,22 @@ interface NativeBuiltinToolDescription {
 
 const BACKGROUND_HANDOFF_RE = /\brunning as a background task\b/i
 
-function extractTextFromValue(value: unknown, parts: string[], depth = 0): void {
-  if (depth > 4 || value === null || value === undefined) return
+function extractTextFromValue(value: unknown, parts: string[], depth = 0, seen = new Set<object>()): void {
+  if (depth > 8 || value === null || value === undefined) return
   if (typeof value === 'string') {
     if (value.trim().length > 0) parts.push(value)
     return
   }
+  if (typeof value !== 'object') return
+  if (seen.has(value)) return
+  seen.add(value)
   if (Array.isArray(value)) {
-    for (const item of value) extractTextFromValue(item, parts, depth + 1)
+    for (const item of value) extractTextFromValue(item, parts, depth + 1, seen)
     return
   }
-  if (typeof value === 'object') {
-    const rec = value as Record<string, unknown>
-    for (const key of ['text', 'output', 'message', 'content']) {
-      if (rec[key] !== undefined) extractTextFromValue(rec[key], parts, depth + 1)
-    }
+  const rec = value as Record<string, unknown>
+  for (const key of ['text', 'output', 'message', 'content']) {
+    if (rec[key] !== undefined) extractTextFromValue(rec[key], parts, depth + 1, seen)
   }
 }
 
@@ -1176,7 +1205,7 @@ function isScheduleToolUpdate(update: AcpSessionUpdate): boolean {
     : (typeof meta?.name === 'string' && meta.name.trim().length > 0 ? meta.name.trim() : '')
   if (rawName.length > 0) return rawName.toLowerCase() === 'schedule'
   const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : ''
-  return /^(?:run\s+)?schedule(?:\s*[:(]|$)/i.test(rawTitle)
+  return /^(?:run\s+schedule(?:\s|$|[:(])|schedule(?:\s*[:(]|$))/i.test(rawTitle)
 }
 
 function isBackgroundSubagentTool(toolName: string, title: string): boolean {
