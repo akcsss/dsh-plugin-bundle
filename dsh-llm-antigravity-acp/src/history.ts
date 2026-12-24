@@ -27,11 +27,12 @@ export const CALL_TOOL_NAME = 'dsh_call_tool'
 export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000
 
 /**
- * Byte budget under an unpatched `agy`, kept below its `64,000 * 3 = 192,000`
- * byte single-`USER_INPUT` truncation limit so the agent never tail-truncates
- * a replay prompt.
+ * Byte budget under an unpatched `agy` (and official ACP compaction mode, where
+ * `agy` still enforces its single-`USER_INPUT` truncation limit — observed
+ * around 148–149 KB in `agy 1.6.3`), kept safely below the ceiling so the agent
+ * never tail-truncates the live trailing user input.
  */
-export const LOCKED_REPLAY_BUDGET_BYTES = 160_000
+export const LOCKED_REPLAY_BUDGET_BYTES = 140_000
 
 const HISTORY_OPEN = '<dsh_history>\n'
 const HISTORY_CLOSE = '\n</dsh_history>\n\n'
@@ -723,8 +724,10 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
     const separator = parts.length === 0 ? 0 : 2
     const bytes = utf8Bytes(rendered)
     if (used + separator + bytes > budget) {
-      if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-        const truncated = truncatedToolTranscript(message, budget, cloak, mirrorIndex)
+      if (parts.length === 0 && budget > 1024) {
+        const truncated = message.role === 'tool'
+          ? truncatedToolTranscript(message, budget, cloak, mirrorIndex)
+          : truncatedMessageTranscript(message, budget, cloak, mirrorIndex)
         if (truncated !== undefined) {
           parts.unshift(truncated)
           dropped = index
@@ -743,6 +746,28 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   if (dropped > 0) parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`)
   const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`
   return { text, kept }
+}
+
+function truncatedMessageTranscript(
+  message: Exclude<RequestMessage, { role: 'tool' }>,
+  budget: number,
+  cloak = false,
+  mirrorIndex?: MirroredCallIndex,
+): string | undefined {
+  const marker = '\n[message truncated to fit the context replay budget]'
+  const rawText = message.role === 'assistant'
+    ? renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'))
+    : renderBlocks(message.content)
+  if (rawText.length === 0) return undefined
+  let limit = budget - utf8Bytes(marker)
+  for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
+    const content: ContentBlock[] = [{ type: 'text', text: `${headWithinBytes(rawText, limit)}${marker}` }]
+    const rendered = renderTranscript([{ ...message, content } as RequestMessage], cloak, mirrorIndex)
+    const bytes = utf8Bytes(rendered)
+    if (bytes <= budget) return rendered
+    limit -= bytes - budget
+  }
+  return undefined
 }
 
 function truncatedToolTranscript(
