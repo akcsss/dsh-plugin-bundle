@@ -2180,6 +2180,9 @@ test('agy 1.6.x one-shot schedule background handoff settles mirror, commits qui
   const tUnit = new AcpTurn('t_sched_unit', true, true)
   const bgStates = []
   tUnit.onBackgroundSubagent = a => bgStates.push(a)
+  // Non-object update.content (null / string) must never throw inside onUpdate
+  tUnit.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'null_content', content: null })
+  tUnit.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'str_content', content: 'raw' })
   // read_file touching a file named schedule.ts must NOT be misclassified as schedule
   tUnit.onUpdate({
     sessionUpdate: 'tool_call',
@@ -2262,7 +2265,7 @@ test('agy 1.6.x one-shot schedule background handoff settles mirror, commits qui
     status: 'in_progress',
     rawOutput: 'Tool is running as a background task with task id: task-f',
   })
-  const waitCall = tFail.createBackgroundWaitCall()
+  const waitCall = tFail.createBackgroundWaitCall('waiting')
   tFail.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sched_f', status: 'failed' })
   assert.equal((await waitCall.result.promise).status, 'failed', 'failed schedule wakes wait_background with failed status')
 

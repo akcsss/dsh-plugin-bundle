@@ -829,7 +829,7 @@ export class AcpTurn {
    */
   onUpdate(update: AcpSessionUpdate): void {
     const content = update.content
-    const text = content !== undefined && !Array.isArray(content) && 'type' in content && content.type === 'text'
+    const text = content !== null && typeof content === 'object' && !Array.isArray(content) && 'type' in content && content.type === 'text'
       ? content.text ?? ''
       : ''
     if (update.sessionUpdate === 'agent_message_chunk' && text.length > 0) {
